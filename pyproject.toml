@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quorumproof-verify"
+version = "0.1.0"
+description = "Offline QuorumProof evidence bundle verifier and decimal rounding comparator"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+cryptography = ["cryptography>=41"]
+
+[project.scripts]
+quorumproof-verify = "quorumproof_verify.cli:main"
+
+[project.urls]
+Homepage = "https://quorumproof.com/"
+Repository = "https://github.com/Quorum-Proof/quorumproof-verify"
+Issues = "https://github.com/Quorum-Proof/quorumproof-verify/issues"
+Documentation = "https://quorumproof.com/tools/offline-evidence-bundle-verifier/"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
