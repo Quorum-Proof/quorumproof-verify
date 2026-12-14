@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.quorumproof/quorumproof-mcp",
+  "title": "QuorumProof Deterministic Verification",
+  "description": "Read-only SQL, ERP cutover, DMARC/SPF DNS, RDS cost, and offline Ed25519 verification tools.",
+  "websiteUrl": "https://quorumproof.com/",
+  "repository": {
+    "url": "https://github.com/Quorum-Proof/quorumproof-verify",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://quorumproof.com/mcp"
+    }
+  ]
+}
