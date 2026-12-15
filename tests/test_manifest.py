@@ -16,7 +16,9 @@ try:
     )
 
     HAS_CRYPTOGRAPHY = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "cryptography":
+        raise
     HAS_CRYPTOGRAPHY = False
 
 from quorumproof_verify import crypto
