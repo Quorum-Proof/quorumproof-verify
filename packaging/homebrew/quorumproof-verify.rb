@@ -20,7 +20,7 @@ class QuorumproofVerify < Formula
       Ed25519 signature verification is not enabled in the Homebrew binary.
       To enable Ed25519 verification, install into a separate virtualenv and
       invoke that environment's CLI directly:
-        python3 -m venv ~/.venvs/quorumproof-verify
+        #{Formula["python@3.12"].opt_bin}/python3.12 -m venv ~/.venvs/quorumproof-verify
         ~/.venvs/quorumproof-verify/bin/pip install 'quorumproof-verify[cryptography] @ https://github.com/Quorum-Proof/quorumproof-verify/archive/refs/tags/v0.1.0.tar.gz'
         ~/.venvs/quorumproof-verify/bin/quorumproof-verify --help
     EOS
