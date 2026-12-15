@@ -27,8 +27,5 @@
       "url": "https://quorumproof.com/mcp",
       "description": "Free, no-signup read-only Streamable HTTP MCP server with 8 deterministic verification tools."
     }
-  },
-  "skills": [
-    "skills/quorumproof-verify/SKILL.md"
-  ]
+  }
 }
