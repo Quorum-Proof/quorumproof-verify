@@ -4,14 +4,21 @@ import sys
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
-)
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
+    HAS_CRYPTOGRAPHY = True
+except ImportError:
+    HAS_CRYPTOGRAPHY = False
+
 from quorumproof_verify import crypto
 from quorumproof_verify.cli import main
 
@@ -25,14 +32,16 @@ def invoke(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict]:
     return exit_code, report
 
 
-@pytest.fixture
-def release_dir(tmp_path: Path) -> Path:
+def _release_dir_fixture(tmp_path: Path) -> Path:
     folder = tmp_path / "release-artifacts"
     (folder / "nested").mkdir(parents=True)
     (folder / "app.tar.gz").write_bytes(b"binary-tar-payload\x00\x01")
     (folder / "notes.txt").write_text("release notes v0.1.0\n", encoding="utf-8")
     (folder / "nested" / "checksums-note.txt").write_text("ok\n", encoding="utf-8")
     return folder
+
+
+release_dir = pytest.fixture(_release_dir_fixture)
 
 
 def _write_ed25519_keypair(tmp_path: Path) -> tuple[Path, Path]:
@@ -135,6 +144,8 @@ def test_manifest_extra_files_strict_and_exclude(
 def test_manifest_sign_and_verify_ed25519(
     release_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    if not HAS_CRYPTOGRAPHY:
+        pytest.skip("optional cryptography extra not installed")
     priv_path, pub_path = _write_ed25519_keypair(tmp_path)
     code, created = invoke(
         capsys, "manifest", "create", str(release_dir), "--sign-key", str(priv_path)
@@ -200,17 +211,18 @@ def test_manifest_custom_output_path_and_exclude_symlinks_and_non_ed25519(
     assert sreport["error"] == "MANIFEST_SYMLINK_REJECTED"
     (release_dir / "evil-link").unlink()
 
-    # RSA private key rejected
-    rsa = generate_private_key(public_exponent=65537, key_size=2048)
-    rsa_path = tmp_path / "rsa.pem"
-    rsa_path.write_bytes(
-        rsa.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    )
-    rcode, rreport = invoke(
-        capsys, "manifest", "create", str(release_dir), "--sign-key", str(rsa_path)
-    )
-    assert rcode == 3
-    assert rreport["error"] == "PRIVKEY_ALGORITHM_MISMATCH"
+    # RSA private key rejected (when optional cryptography extra is installed)
+    if HAS_CRYPTOGRAPHY:
+        rsa = generate_private_key(public_exponent=65537, key_size=2048)
+        rsa_path = tmp_path / "rsa.pem"
+        rsa_path.write_bytes(
+            rsa.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        )
+        rcode, rreport = invoke(
+            capsys, "manifest", "create", str(release_dir), "--sign-key", str(rsa_path)
+        )
+        assert rcode == 3
+        assert rreport["error"] == "PRIVKEY_ALGORITHM_MISMATCH"
 
 
 def test_manifest_create_empty_dir_and_missing_cryptography_error(
@@ -222,7 +234,8 @@ def test_manifest_create_empty_dir_and_missing_cryptography_error(
     assert ecode == 3
     assert ereport["error"] == "MANIFEST_EMPTY"
 
-    priv_path, _ = _write_ed25519_keypair(tmp_path)
+    priv_path = tmp_path / "dummy_signer.pem"
+    priv_path.write_text("placeholder\n", encoding="utf-8")
     real_import = __import__
 
     def fake_import(name: str, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -265,41 +278,67 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
     spaced = release_dir / "release notes 2026.txt"
     spaced.write_text("spaced filename ok\n", encoding="utf-8")
 
-    priv_path, pub_path = _write_ed25519_keypair(tmp_path)
     out_manifest = tmp_path / "out.sha256"
     out_env = tmp_path / "out.sig.json"
 
-    ccode, creport = invoke(
-        capsys,
-        "manifest",
-        "create",
-        str(release_dir),
-        "--output",
-        str(out_manifest),
-        "--sign-key",
-        str(priv_path),
-        "--envelope",
-        str(out_env),
-    )
-    assert ccode == 0
-    assert creport["files_hashed"] == 4
+    if HAS_CRYPTOGRAPHY:
+        priv_path, pub_path = _write_ed25519_keypair(tmp_path)
+        ccode, creport = invoke(
+            capsys,
+            "manifest",
+            "create",
+            str(release_dir),
+            "--output",
+            str(out_manifest),
+            "--sign-key",
+            str(priv_path),
+            "--envelope",
+            str(out_env),
+        )
+        assert ccode == 0
+        assert creport["files_hashed"] == 4
 
-    vcode, vreport = invoke(
-        capsys,
-        "manifest",
-        "verify",
-        str(release_dir),
-        "--manifest",
-        str(out_manifest),
-        "--pubkey",
-        str(pub_path),
-        "--envelope",
-        str(out_env),
-        "--strict",
-    )
-    assert vcode == 0
-    assert vreport["files_verified"] == 4
-    assert vreport["signature_verified"] is True
+        vcode, vreport = invoke(
+            capsys,
+            "manifest",
+            "verify",
+            str(release_dir),
+            "--manifest",
+            str(out_manifest),
+            "--pubkey",
+            str(pub_path),
+            "--envelope",
+            str(out_env),
+            "--strict",
+        )
+        assert vcode == 0
+        assert vreport["files_verified"] == 4
+        assert vreport["signature_verified"] is True
+    else:
+        priv_path = tmp_path / "signer.pem"
+        priv_path.write_text("placeholder\n", encoding="utf-8")
+        ccode, creport = invoke(
+            capsys,
+            "manifest",
+            "create",
+            str(release_dir),
+            "--output",
+            str(out_manifest),
+        )
+        assert ccode == 0
+        assert creport["files_hashed"] == 4
+
+        vcode, vreport = invoke(
+            capsys,
+            "manifest",
+            "verify",
+            str(release_dir),
+            "--manifest",
+            str(out_manifest),
+            "--strict",
+        )
+        assert vcode == 0
+        assert vreport["files_verified"] == 4
 
     # Output collisions (output==envelope and output==sign-key) must be rejected cleanly
     col1, col1_rep = invoke(

@@ -471,7 +471,7 @@ def build_signature_envelope(manifest: bytes, privkey_path: Path) -> bytes:
         privkey_path, 65536, "PRIVKEY_INVALID", "Ed25519 private key PEM"
     )
     try:
-        key = load_pem_private_key(pem_bytes, password=None)
+        key = load_pem_private_key(pem_bytes, None)
     except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise CliError(
             "PRIVKEY_INVALID", "Supply an unencrypted Ed25519 private key PEM"
