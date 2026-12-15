@@ -10,9 +10,21 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_plugin_manifests_match_and_valid():
     root_manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     claude_manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    codex_manifest = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    mcp_config = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
     assert root_manifest == claude_manifest
     assert root_manifest["name"] == "quorumproof-verify"
     assert root_manifest["mcpServers"]["quorumproof"]["url"] == "https://quorumproof.com/mcp"
+    for key in ("name", "version", "description", "author", "homepage", "repository", "license"):
+        assert codex_manifest[key] == root_manifest[key]
+    assert codex_manifest["mcpServers"] == "./.mcp.json"
+    assert mcp_config["mcpServers"] == root_manifest["mcpServers"]
+    assert (ROOT / codex_manifest["skills"].lstrip("./")).is_dir()
+    interface = codex_manifest["interface"]
+    assert interface["displayName"]
+    assert interface["shortDescription"]
+    assert (ROOT / interface["composerIcon"].lstrip("./")).is_file()
+    assert (ROOT / interface["logo"].lstrip("./")).is_file()
 
 
 def test_benchmark_summary_reconciles():
