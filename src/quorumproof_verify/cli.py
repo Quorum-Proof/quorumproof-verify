@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import json
+import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +21,9 @@ from .crypto import (
     CliError,
     build_signature_envelope,
     canonical_json,
+    fold_path_part,
+    fold_relpath,
+    is_unsafe_manifest_path,
     json_object,
     open_dir_nofollow,
     parse_manifest,
@@ -172,10 +176,121 @@ def _bundle(args: argparse.Namespace) -> int:
 
 
 def _relpath_inside(root: Path, target: Path) -> str | None:
-    try:
-        return target.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
+    if target.name in ("", ".", ".."):
         return None
+    if ".." in target.parts:
+        try:
+            if not target.parent.is_dir():
+                return None
+        except OSError:
+            return None
+    try:
+        root_real = Path(os.path.realpath(root))
+        parent_real = Path(os.path.realpath(target.parent))
+    except OSError:
+        return None
+
+    tail: list[str] = [target.name]
+    cur = parent_real
+    while True:
+        try:
+            if os.path.lexists(cur) and os.path.lexists(root_real) and os.path.samefile(cur, root_real):
+                return "/".join(reversed(tail))
+        except OSError:
+            return None
+        if cur == cur.parent:
+            return None
+        tail.append(cur.name)
+        cur = cur.parent
+
+
+def _canon_no_leaf_follow(target: Path) -> Path:
+    parent = target.parent if str(target.parent) else Path(".")
+    try:
+        parent_real = Path(os.path.realpath(parent))
+    except OSError:
+        parent_real = Path(os.path.abspath(parent))
+    return parent_real / target.name
+
+
+def _dir_is_case_insensitive(directory: Path) -> bool:
+    try:
+        if not directory.is_dir():
+            return False
+    except OSError:
+        return False
+    probe = directory.name.swapcase()
+    if probe != directory.name:
+        swapped = directory.parent / probe
+        try:
+            if swapped.exists() and os.path.samefile(directory, swapped):
+                return True
+            if directory.exists() and not swapped.exists():
+                return False
+        except OSError:
+            pass
+    return sys.platform == "darwin" or os.name == "nt"
+
+
+def _existing_ancestor_and_tail(canon_path: Path) -> tuple[Path, tuple[str, ...]]:
+    tail = [canon_path.name]
+    cur = canon_path.parent
+    while cur != cur.parent:
+        try:
+            exists = os.path.lexists(cur)
+        except OSError:
+            exists = False
+        if exists:
+            break
+        tail.append(cur.name)
+        cur = cur.parent
+    tail.reverse()
+    return cur, tuple(tail)
+
+
+def _fold_path_part(part: str) -> str:
+    return fold_path_part(part)
+
+
+def _target_inode(target: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode):
+        return (st.st_dev, st.st_ino)
+    return None
+
+
+def _same_output_target(a: Path, b: Path) -> bool:
+    try:
+        if os.path.lexists(a) and os.path.lexists(b):
+            sa = os.lstat(a)
+            sb = os.lstat(b)
+            if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+                return True
+    except OSError:
+        pass
+    ca = _canon_no_leaf_follow(a)
+    cb = _canon_no_leaf_follow(b)
+    if ca == cb:
+        return True
+    anc_a, tail_a = _existing_ancestor_and_tail(ca)
+    anc_b, tail_b = _existing_ancestor_and_tail(cb)
+    try:
+        if os.path.lexists(anc_a) and os.path.lexists(anc_b) and os.path.samefile(anc_a, anc_b):
+            if tail_a == tail_b:
+                return True
+            if (
+                len(tail_a) == len(tail_b)
+                and _dir_is_case_insensitive(anc_a)
+                and [_fold_path_part(part) for part in tail_a]
+                == [_fold_path_part(part) for part in tail_b]
+            ):
+                return True
+    except OSError:
+        pass
+    return False
 
 
 def _manifest_create(args: argparse.Namespace) -> int:
@@ -187,16 +302,39 @@ def _manifest_create(args: argparse.Namespace) -> int:
         (args.envelope or (args.directory / ENVELOPE)) if args.sign_key else None
     )
 
+    if envelope_path is not None and _same_output_target(output_path, envelope_path):
+        raise CliError(
+            "ARGUMENTS_INVALID", "--output and --envelope must refer to distinct files"
+        )
+    if args.sign_key is not None and (
+        _same_output_target(output_path, args.sign_key)
+        or (envelope_path is not None and _same_output_target(envelope_path, args.sign_key))
+    ):
+        raise CliError(
+            "ARGUMENTS_INVALID", "Refusing to overwrite --sign-key with output file"
+        )
+
     root_fd = open_dir_nofollow(args.directory, error_code="UNSAFE_MANIFEST_ROOT")
     try:
         skip_rels = [MANIFEST, ENVELOPE, LEGACY_SIGNATURE]
+        skip_folded_inodes: list[tuple[str, tuple[int, int]]] = []
+        for default_name in (MANIFEST, ENVELOPE, LEGACY_SIGNATURE):
+            ino = _target_inode(args.directory / default_name)
+            if ino is not None:
+                skip_folded_inodes.append((fold_relpath(default_name), ino))
         for target in (output_path, envelope_path):
             if target is not None:
                 rel = _relpath_inside(args.directory, target)
                 if rel:
                     skip_rels.append(rel)
+                    ino = _target_inode(target)
+                    if ino is not None:
+                        skip_folded_inodes.append((fold_relpath(rel), ino))
         files = walk_regular_files(
-            root_fd, excludes=args.exclude or (), extra_skip_relpaths=skip_rels
+            root_fd,
+            excludes=args.exclude or (),
+            extra_skip_relpaths=skip_rels,
+            skip_folded_inodes=skip_folded_inodes,
         )
         if not files:
             raise CliError(
@@ -204,12 +342,32 @@ def _manifest_create(args: argparse.Namespace) -> int:
             )
         lines: list[str] = []
         for rel in files:
-            digest = sha256_at(root_fd, rel)
+            if is_unsafe_manifest_path(rel):
+                raise CliError(
+                    "UNSAFE_MANIFEST_PATH",
+                    f"Filename {rel!r} cannot be safely represented in {MANIFEST}",
+                )
+            try:
+                digest = sha256_at(root_fd, rel)
+            except FileNotFoundError as exc:
+                raise CliError("BUNDLE_FILE_MISSING", f"Missing {rel!r}") from exc
+            except OSError as exc:
+                raise CliError("BUNDLE_FILE_UNREADABLE", f"Cannot safely read {rel!r}") from exc
             lines.append(f"{digest}  {rel}\n")
     finally:
         os.close(root_fd)
 
-    manifest_bytes = "".join(lines).encode("utf-8")
+    try:
+        manifest_bytes = "".join(lines).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CliError(
+            "UNSAFE_MANIFEST_PATH",
+            f"Manifest contains non-UTF-8 filename characters: {exc}",
+        ) from exc
+    if len(manifest_bytes) > 4 * 1024 * 1024:
+        raise CliError(
+            "MANIFEST_TOO_LARGE", "Generated MANIFEST.sha256 exceeds 4 MiB verification limit"
+        )
     envelope_bytes = (
         build_signature_envelope(manifest_bytes, args.sign_key)
         if args.sign_key is not None
@@ -239,9 +397,14 @@ def _manifest_create(args: argparse.Namespace) -> int:
 def _manifest_verify(args: argparse.Namespace) -> int:
     if args.allow_legacy_sig and args.pubkey is None:
         raise CliError("ARGUMENTS_INVALID", "--allow-legacy-sig requires --pubkey")
+    if args.envelope is not None and args.pubkey is None:
+        raise CliError("ARGUMENTS_INVALID", "--envelope requires --pubkey")
 
     manifest_path: Path = args.manifest or (args.directory / MANIFEST)
     manifest_rel = _relpath_inside(args.directory, manifest_path)
+    envelope_rel = (
+        _relpath_inside(args.directory, args.envelope) if args.envelope is not None else None
+    )
 
     root_fd = open_dir_nofollow(args.directory, error_code="UNSAFE_MANIFEST_ROOT")
     try:
@@ -257,14 +420,35 @@ def _manifest_verify(args: argparse.Namespace) -> int:
                 actual = sha256_at(root_fd, name)
             except FileNotFoundError as exc:
                 raise CliError("BUNDLE_FILE_MISSING", f"Missing {name!r}") from exc
+            except OSError as exc:
+                raise CliError("BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}") from exc
             if actual != expected:
                 raise CliError("DIGEST_MISMATCH", f"SHA-256 mismatch for {name!r}", 1)
 
         skip_rels = [MANIFEST, ENVELOPE, LEGACY_SIGNATURE]
-        if manifest_rel:
-            skip_rels.append(manifest_rel)
+        skip_folded_inodes: list[tuple[str, tuple[int, int]]] = []
+        for default_name in (MANIFEST, ENVELOPE, LEGACY_SIGNATURE):
+            ino = _target_inode(args.directory / default_name)
+            if ino is not None:
+                skip_folded_inodes.append((fold_relpath(default_name), ino))
+        effective_envelope = args.envelope or (args.directory / ENVELOPE)
+        effective_envelope_rel = _relpath_inside(args.directory, effective_envelope)
+        for target, rel in (
+            (manifest_path, manifest_rel),
+            (effective_envelope, effective_envelope_rel),
+        ):
+            if rel:
+                if rel not in skip_rels:
+                    skip_rels.append(rel)
+                if target is not None:
+                    ino = _target_inode(target)
+                    if ino is not None:
+                        skip_folded_inodes.append((fold_relpath(rel), ino))
         present_files = walk_regular_files(
-            root_fd, excludes=args.exclude or (), extra_skip_relpaths=skip_rels
+            root_fd,
+            excludes=args.exclude or (),
+            extra_skip_relpaths=skip_rels,
+            skip_folded_inodes=skip_folded_inodes,
         )
         extra_files = sorted(set(present_files) - set(entries))
         if extra_files and (args.strict or args.fail_on_extra):
@@ -276,7 +460,14 @@ def _manifest_verify(args: argparse.Namespace) -> int:
             )
 
         if args.pubkey is not None:
-            verify_signature(root_fd, manifest_bytes, args.pubkey, args.allow_legacy_sig)
+            verify_signature(
+                root_fd,
+                manifest_bytes,
+                args.pubkey,
+                args.allow_legacy_sig,
+                envelope_path=args.envelope,
+                envelope_rel=envelope_rel,
+            )
     finally:
         os.close(root_fd)
 
@@ -460,6 +651,12 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PEM",
         help="Verify Ed25519 signature with trusted public key (requires [cryptography])",
+    )
+    m_verify.add_argument(
+        "--envelope",
+        type=Path,
+        metavar="FILE",
+        help="Signature envelope path (default: <directory>/MANIFEST.sig.json)",
     )
     m_verify.add_argument(
         "--allow-legacy-sig",

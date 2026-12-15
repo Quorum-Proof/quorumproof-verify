@@ -189,3 +189,89 @@ def test_rounding_cli_entrypoint_stdin_subprocess() -> None:
     )
     assert v_res.returncode == 0
     assert "0.1.0" in v_res.stdout
+
+
+def test_rounding_high_precision_totals_duplicate_json_keys_missing_id_and_tsv_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    huge = "1" + "0" * 29
+    high_json = tmp_path / "huge.json"
+    high_json.write_text(
+        json.dumps(
+            [
+                {"id": "H1", "amount": f"{huge}.00", "rate": "1"},
+                {"id": "D1", "amount": "1110.00", "rate": "0.0575"},
+                {"id": "H2", "amount": f"-{huge}.00", "rate": "1"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    code, report = invoke(
+        capsys, "rounding", "--json-input", str(high_json), "--id-col", "id"
+    )
+    assert code == 1
+    assert report["total_drift"] == "0.01"
+    assert report["abs_total_drift"] == "0.01"
+    assert report["total_exact"] == "63.825"
+
+    dup_json = tmp_path / "dup.json"
+    dup_json.write_text(
+        '[{"amount": "1110.00", "rate": "0.0575", "rate": "0"}]', encoding="utf-8"
+    )
+    dcode, dreport = invoke(capsys, "rounding", "--json-input", str(dup_json))
+    assert dcode == 3
+    assert dreport["error"] == "JSON_INVALID"
+
+    miss_id = tmp_path / "miss_id.json"
+    miss_id.write_text('[{"amount": "100.00", "rate": "0.05"}]', encoding="utf-8")
+    mcode, mreport = invoke(
+        capsys, "rounding", "--json-input", str(miss_id), "--id-col", "order_id"
+    )
+    assert mcode == 3
+    assert mreport["error"] == "JSON_ROW_INVALID"
+
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("[]", encoding="utf-8")
+    ecode, ereport = invoke(capsys, "rounding", "--json-input", str(empty_json))
+    assert ecode == 3
+    assert ereport["error"] == "JSON_EMPTY"
+
+    bad_tsv = tmp_path / "bad.tsv"
+    bad_tsv.write_text("amount\n10.00\n", encoding="utf-8")
+    tcode, treport = invoke(capsys, "rounding", "--tsv", str(bad_tsv))
+    assert tcode == 3
+    assert treport["error"] == "TSV_HEADER_INVALID"
+
+    # Extreme scale mixed with 1e-50 drift must preserve exactness; blank CSV ID must fail
+    scale = "1" + "0" * 99
+    ext_json = tmp_path / "extreme.json"
+    ext_json.write_text(
+        json.dumps(
+            [
+                {"id": "S1", "amount": scale, "rate": "1"},
+                {"id": "S2", "amount": "0." + "0" * 49 + "1", "rate": "1"},
+                {"id": "S3", "amount": f"-{scale}", "rate": "1"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    xcode, xreport = invoke(capsys, "rounding", "--json-input", str(ext_json), "--id-col", "id")
+    assert xcode == 0
+    assert xreport["total_exact"] == "0." + "0" * 49 + "1"
+
+    blank_id_csv = tmp_path / "blank_id.csv"
+    blank_id_csv.write_text("id,amount,rate\n ,100.00,0.05\n", encoding="utf-8")
+    bcode, breport = invoke(capsys, "rounding", "--csv", str(blank_id_csv), "--id-col", "id")
+    assert bcode == 3
+    assert breport["error"] == "CSV_ROW_INVALID"
+
+    # Stdin OSError must produce CliError JSON (exit 3), not uncaught exception
+    class BrokenStdin:
+        @property
+        def buffer(self):  # type: ignore[no-untyped-def]
+            raise OSError("broken stdin")
+
+    monkeypatch.setattr(sys, "stdin", BrokenStdin())
+    scode, sreport = invoke(capsys, "rounding", "--input", "-", "--format", "csv")
+    assert scode == 3
+    assert sreport["error"] == "INPUT_INVALID"

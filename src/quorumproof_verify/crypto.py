@@ -10,6 +10,9 @@ import json
 import os
 import re
 import stat
+import tempfile
+import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -25,7 +28,7 @@ ENVELOPE_PURPOSE = "quorumproof.manifest.v2"
 SIGNATURE_DOMAIN = b"QUORUMPROOF-MANIFEST-V2\x00"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
-DEFAULT_MANIFEST_EXCLUDES = frozenset(
+DEFAULT_VCS_EXCLUDES = frozenset(
     {
         ".git",
         ".hg",
@@ -33,11 +36,44 @@ DEFAULT_MANIFEST_EXCLUDES = frozenset(
         "__pycache__",
         ".pytest_cache",
         ".DS_Store",
+    }
+)
+DEFAULT_ROOT_ARTIFACT_FILES = frozenset(
+    {
         MANIFEST,
         ENVELOPE,
         LEGACY_SIGNATURE,
     }
 )
+DEFAULT_MANIFEST_EXCLUDES = DEFAULT_VCS_EXCLUDES | DEFAULT_ROOT_ARTIFACT_FILES
+
+
+def fold_path_part(part: str) -> str:
+    """Canonicalize Unicode composition and case for case-insensitive path comparisons."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
+
+
+def fold_relpath(rel: str) -> str:
+    """Fold every component of a POSIX relative manifest path."""
+    return "/".join(fold_path_part(part) for part in rel.split("/"))
+
+
+def is_unsafe_manifest_path(name: str) -> bool:
+    """Reject empty, tilde-prefixed, backslash, control, Unicode-separator, surrogate, or '..' paths."""
+    return (
+        not name
+        or name.startswith("~")
+        or "\\" in name
+        or any(
+            ord(char) < 32
+            or ord(char) == 127
+            or 0x80 <= ord(char) <= 0x9F
+            or ord(char) in (0x2028, 0x2029)
+            or 0xD800 <= ord(char) <= 0xDFFF
+            for char in name
+        )
+        or any(part in ("", ".", "..") for part in name.split("/"))
+    )
 
 
 class CliError(Exception):
@@ -209,34 +245,53 @@ def read_regular_file(path: Path, limit: int, error_code: str, label: str) -> by
             if len(data) > limit:
                 raise CliError(error_code, f"{label} exceeds {limit} bytes")
         return bytes(data)
+    except CliError:
+        raise
+    except OSError as exc:
+        raise CliError(error_code, f"Cannot safely read {label}: {str(path)!r}") from exc
     finally:
         os.close(fd)
 
 
 def write_regular_file(path: Path, data: bytes, error_code: str) -> None:
-    """Atomically write bytes to path, refusing symlinks at target."""
-    if path.is_symlink():
-        raise CliError(error_code, f"Refusing symlink output target {str(path)!r}")
-    if path.parent and not path.parent.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    """Atomically write bytes to path, refusing symlinks or directories at target."""
+    tmp_path: Path | None = None
     try:
-        fd = os.open(tmp_path, flags, 0o644)
+        if path.is_symlink():
+            raise CliError(error_code, f"Refusing symlink output target {str(path)!r}")
+        if path.exists() and path.is_dir():
+            raise CliError(error_code, f"Refusing directory output target {str(path)!r}")
+        if ".." in path.parts and not path.parent.exists():
+            raise CliError(
+                error_code,
+                f"Parent directory for output target {str(path)!r} does not exist",
+            )
+        parent = path.parent if str(path.parent) else Path(".")
+        parent_real = Path(os.path.realpath(parent))
+        if not parent_real.exists():
+            parent_real.mkdir(parents=True, exist_ok=True)
+        resolved_target = parent_real / path.name
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(parent_real),
+        )
+        tmp_path = Path(tmp_name)
         try:
             view = memoryview(data)
             written = 0
             while written < len(view):
                 written += os.write(fd, view[written:])
+            os.chmod(fd, 0o644)
         finally:
             os.close(fd)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, resolved_target)
     except OSError as exc:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise CliError(error_code, f"Cannot write {str(path)!r}: {exc}") from exc
 
 
@@ -250,22 +305,41 @@ def parse_manifest(raw: bytes, required: Sequence[str] = ()) -> dict[str, str]:
         ) from exc
 
     entries: dict[str, str] = {}
-    for line_number, line in enumerate(manifest.splitlines(), start=1):
-        fields = line.split()
-        if not fields:
+    raw_lines = manifest.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    for line_number, line in enumerate(raw_lines, start=1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not line.strip():
             continue
-        if len(fields) != 2 or not SHA256_HEX.fullmatch(fields[0]):
+        if len(line) < 66 or not SHA256_HEX.fullmatch(line[:64]):
             raise CliError(
                 "MANIFEST_ENTRY_INVALID",
                 f"Invalid digest or path on line {line_number}",
             )
-        digest, name = fields
-        if (
-            name.startswith("~")
-            or "\\" in name
-            or any(ord(char) < 32 or ord(char) == 127 for char in name)
-            or any(part in ("", ".", "..") for part in name.split("/"))
-        ):
+        rest = line[64:]
+        stripped = rest.lstrip(" \t")
+        ws_prefix = rest[: len(rest) - len(stripped)]
+        sep2 = line[64:66]
+        if "\t" in ws_prefix:
+            name = stripped
+            if not name:
+                raise CliError(
+                    "MANIFEST_ENTRY_INVALID",
+                    f"Invalid digest or path delimiter on line {line_number}",
+                )
+        elif sep2 in ("  ", " *"):
+            name = line[66:]
+        elif line[64] == " " and not line[65].isspace() and line[65] != "*":
+            name = line[65:]
+        else:
+            raise CliError(
+                "MANIFEST_ENTRY_INVALID",
+                f"Invalid digest or path delimiter on line {line_number}",
+            )
+        digest = line[:64]
+        if is_unsafe_manifest_path(name):
             raise CliError("UNSAFE_MANIFEST_PATH", f"Unsafe path on line {line_number}")
         if name in entries:
             raise CliError(
@@ -281,12 +355,26 @@ def parse_manifest(raw: bytes, required: Sequence[str] = ()) -> dict[str, str]:
     return entries
 
 
-def _is_excluded(rel: str, name: str, excludes: Sequence[str]) -> bool:
-    if name in DEFAULT_MANIFEST_EXCLUDES or rel in DEFAULT_MANIFEST_EXCLUDES:
+def _is_excluded(rel: str, name: str, excludes: Sequence[str], *, is_dir: bool = False) -> bool:
+    if rel in DEFAULT_VCS_EXCLUDES:
+        return True
+    if not is_dir and rel in DEFAULT_ROOT_ARTIFACT_FILES:
         return True
     return any(
         fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) for pat in excludes
     )
+
+
+def _same_entry_via_case_probe(dir_fd: int, name: str, st: os.stat_result) -> bool:
+    """Return True when dir_fd resolves swapped case to the exact same inode as name."""
+    swapped = name.swapcase()
+    if swapped == name:
+        return False
+    try:
+        alt = os.lstat(swapped, dir_fd=dir_fd)
+    except OSError:
+        return False
+    return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino)
 
 
 def walk_regular_files(
@@ -294,18 +382,29 @@ def walk_regular_files(
     *,
     excludes: Sequence[str] = (),
     extra_skip_relpaths: Iterable[str] = (),
+    skip_folded_inodes: Iterable[tuple[str, tuple[int, int]]] = (),
 ) -> list[str]:
     """Walk directory descriptor safely without following symlinks; return sorted relpaths."""
     skip_set = set(extra_skip_relpaths)
+    skip_inode_map: dict[str, set[tuple[int, int]]] = {}
+    for f_rel, ino in skip_folded_inodes:
+        skip_inode_map.setdefault(f_rel, set()).add(ino)
     collected: list[str] = []
 
     def _walk(dir_fd: int, prefix: str) -> None:
-        with os.scandir(dir_fd) as entries:
-            items = sorted(entries, key=lambda e: e.name)
+        try:
+            with os.scandir(dir_fd) as entries:
+                items = sorted(entries, key=lambda e: e.name)
+        except OSError as exc:
+            loc = prefix or "."
+            raise CliError(
+                "MANIFEST_DIR_UNREADABLE", f"Cannot list directory {loc!r}: {exc}"
+            ) from exc
+        folded_counts = Counter(fold_path_part(e.name) for e in items)
         for entry in items:
             name = entry.name
             rel = f"{prefix}/{name}" if prefix else name
-            if rel in skip_set or _is_excluded(rel, name, excludes):
+            if _is_excluded(rel, name, excludes, is_dir=True):
                 continue
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
@@ -318,16 +417,30 @@ def walk_regular_files(
                     "MANIFEST_SYMLINK_REJECTED", f"Refusing symlink {rel!r}"
                 )
             if stat.S_ISDIR(st.st_mode):
-                sub_fd = os.open(
-                    name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=dir_fd,
-                )
+                try:
+                    sub_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=dir_fd,
+                    )
+                except OSError as exc:
+                    raise CliError(
+                        "MANIFEST_DIR_UNREADABLE", f"Cannot open directory {rel!r}: {exc}"
+                    ) from exc
                 try:
                     _walk(sub_fd, rel)
                 finally:
                     os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
+                if rel in skip_set or rel in DEFAULT_ROOT_ARTIFACT_FILES:
+                    continue
+                if (
+                    (st.st_dev, st.st_ino)
+                    in skip_inode_map.get(fold_relpath(rel), ())
+                    and folded_counts[fold_path_part(name)] == 1
+                    and _same_entry_via_case_probe(dir_fd, name, st)
+                ):
+                    continue
                 collected.append(rel)
             else:
                 raise CliError(
@@ -461,7 +574,13 @@ def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes,
 
 
 def verify_signature(
-    root_fd: int, manifest: bytes, pubkey: Path, allow_legacy: bool
+    root_fd: int,
+    manifest: bytes,
+    pubkey: Path,
+    allow_legacy: bool,
+    *,
+    envelope_path: Path | None = None,
+    envelope_rel: str | None = None,
 ) -> None:
     """Verify Ed25519 signature on MANIFEST.sha256 using optional cryptography extra."""
     try:
@@ -488,17 +607,26 @@ def verify_signature(
             "PUBKEY_ALGORITHM_MISMATCH", "Expected an Ed25519 public key PEM"
         )
 
-    try:
-        envelope = read_at(root_fd, ENVELOPE, 512 * 1024)
-    except FileNotFoundError as exc:
-        if not allow_legacy:
-            raise CliError(
-                "LEGACY_SIG_DISALLOWED_BY_POLICY", f"Missing {ENVELOPE}"
-            ) from exc
-        payload = manifest
-        signature = required_file(root_fd, LEGACY_SIGNATURE, 128)
-    else:
+    if envelope_path is not None:
+        if envelope_rel is not None:
+            envelope = required_file(root_fd, envelope_rel, 512 * 1024)
+        else:
+            envelope = read_regular_file(
+                envelope_path, 512 * 1024, "BUNDLE_FILE_MISSING", ENVELOPE
+            )
         payload, signature = _envelope_signature(envelope, manifest, pem)
+    else:
+        try:
+            envelope = read_at(root_fd, ENVELOPE, 512 * 1024)
+        except FileNotFoundError as exc:
+            if not allow_legacy:
+                raise CliError(
+                    "LEGACY_SIG_DISALLOWED_BY_POLICY", f"Missing {ENVELOPE}"
+                ) from exc
+            payload = manifest
+            signature = required_file(root_fd, LEGACY_SIGNATURE, 128)
+        else:
+            payload, signature = _envelope_signature(envelope, manifest, pem)
 
     if len(signature) != 64:
         raise CliError(

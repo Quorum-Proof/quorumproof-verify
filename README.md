@@ -60,7 +60,7 @@ Hash every regular file in any build or release directory and verify it offline 
 quorumproof-verify manifest create ./dist-release --exclude "*.tmp" --json
 
 # Verify offline and fail if unmanifested files were added
-quorumproof-verify manifest verify ./dist-release --strict --json
+quorumproof-verify manifest verify ./dist-release --exclude "*.tmp" --strict --json
 ```
 
 With the optional `[cryptography]` extra installed, you can sign `MANIFEST.sha256` into `MANIFEST.sig.json` with an unencrypted Ed25519 private key PEM and verify with the trusted public key:
@@ -76,7 +76,7 @@ quorumproof-verify manifest verify ./dist-release --pubkey release-ed25519.pub.p
 # Offline SHA-256 and hash-chain verification (reports INTEGRITY_OK_UNSIGNED when unsigned)
 quorumproof-verify bundle ./evidence-dir --json
 
-# Release gate requiring valid Ed25519 signature envelope
+# Signed integrity verification (exits 0 when crypto/chain integrity holds; gate CI on JSON verdict == PASS_READY_FOR_RELEASE)
 quorumproof-verify bundle ./evidence-dir --pubkey trusted-ed25519.pub.pem --strict --json
 ```
 
