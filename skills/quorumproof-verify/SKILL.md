@@ -14,8 +14,8 @@ Deterministic, zero-LLM software release and data verification.
 
 ## Quick Commands
 ```bash
-quorumproof-verify rounding --subtotal 1110.00 --tax-rate 5.75
-quorumproof-verify manifest --manifest ./MANIFEST.sha256
+quorumproof-verify rounding --amount 1110.00 --rate 5.75 --rate-unit percent
+quorumproof-verify manifest verify . --manifest ./MANIFEST.sha256
 ```
 
 Docs: https://quorumproof.com/docs/

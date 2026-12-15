@@ -36,40 +36,38 @@ def test_homebrew_formula_and_pyproject_extra_consistent():
 
 def test_skill_doc_cli_commands_work(tmp_path):
     skill = (ROOT / "skills" / "quorumproof-verify" / "SKILL.md").read_text(encoding="utf-8")
-    assert "quorumproof-verify rounding --subtotal 1110.00 --tax-rate 5.75" in skill
-    assert "quorumproof-verify manifest --manifest ./MANIFEST.sha256" in skill
+    assert "quorumproof-verify rounding --amount 1110.00 --rate 5.75 --rate-unit percent" in skill
+    assert "quorumproof-verify manifest verify . --manifest ./MANIFEST.sha256" in skill
 
+    env = {"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"}
     r = subprocess.run(
-        [sys.executable, "-m", "quorumproof_verify.cli", "rounding", "--subtotal", "1110.00", "--tax-rate", "5.75"],
+        [sys.executable, "-m", "quorumproof_verify.cli", "rounding", "--amount", "1110.00", "--rate", "5.75", "--rate-unit", "percent"],
         cwd=str(ROOT),
-        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert r.returncode in (0, 1)
+    assert r.returncode == 1, r.stdout + r.stderr
     assert "63.8" in (r.stdout + r.stderr)
 
     sample = tmp_path / "sample.txt"
     sample.write_text("ok\n", encoding="utf-8")
     manifest = tmp_path / "MANIFEST.sha256"
     r_create = subprocess.run(
-        [sys.executable, "-m", "quorumproof_verify.cli", "manifest", "--create", str(tmp_path), "--manifest", str(manifest)],
+        [sys.executable, "-m", "quorumproof_verify.cli", "manifest", "create", str(tmp_path), "--output", str(manifest)],
         cwd=str(ROOT),
-        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    if r_create.returncode != 0:
-        # fallback: write standard sha256sum format and verify --manifest works
-        import hashlib
-        digest = hashlib.sha256(sample.read_bytes()).hexdigest()
-        manifest.write_text(f"{digest}  sample.txt\n", encoding="utf-8")
+    assert r_create.returncode == 0, r_create.stdout + r_create.stderr
+
     r_verify = subprocess.run(
-        [sys.executable, "-m", "quorumproof_verify.cli", "manifest", "--manifest", str(manifest)],
+        [sys.executable, "-m", "quorumproof_verify.cli", "manifest", "verify", ".", "--manifest", "./MANIFEST.sha256"],
         cwd=str(tmp_path),
-        env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
