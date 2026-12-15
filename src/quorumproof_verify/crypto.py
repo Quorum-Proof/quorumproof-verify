@@ -1,0 +1,512 @@
+"""Safe POSIX descriptor-relative hashing, manifest, and Ed25519 helpers."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any, NoReturn
+
+MANIFEST = "MANIFEST.sha256"
+EVIDENCE = "evidence_bundle.json"
+SIGNOFF = "RELEASE-SIGNOFF.md"
+ENVELOPE = "MANIFEST.sig.json"
+LEGACY_SIGNATURE = "MANIFEST.sha256.sig"
+ENVELOPE_SCHEMA = "quorumproof.sig-envelope/2"
+ENVELOPE_PURPOSE = "quorumproof.manifest.v2"
+SIGNATURE_DOMAIN = b"QUORUMPROOF-MANIFEST-V2\x00"
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+DEFAULT_MANIFEST_EXCLUDES = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        ".pytest_cache",
+        ".DS_Store",
+        MANIFEST,
+        ENVELOPE,
+        LEGACY_SIGNATURE,
+    }
+)
+
+
+class CliError(Exception):
+    """Structured CLI error mapped to deterministic exit codes."""
+
+    def __init__(self, code: str, message: str, exit_code: int = 3) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return lowercase hex SHA-256 digest of bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_json(value: dict[str, Any]) -> bytes:
+    """Serialize a mapping deterministically in UTF-8 compact sorted JSON."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"Duplicate JSON key {name!r}")
+        result[name] = value
+    return result
+
+
+def _reject_constant(value: str) -> NoReturn:
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def json_object(raw: bytes, code: str, name: str) -> dict[str, Any]:
+    """Decode strict UTF-8 JSON object rejecting duplicate keys and NaN/Infinity."""
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise CliError(code, f"{name}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise CliError(code, f"{name} must contain a JSON object")
+    return value
+
+
+def require_posix_dir_fd() -> None:
+    """Verify POSIX dir_fd and O_NOFOLLOW support before opening directories."""
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        raise CliError(
+            "BUNDLE_PLATFORM_UNSUPPORTED",
+            "Verification requires POSIX descriptor-relative reads",
+        )
+
+
+def open_dir_nofollow(directory: Path, error_code: str = "UNSAFE_BUNDLE_ROOT") -> int:
+    """Open a directory without following symlinks on the final component."""
+    require_posix_dir_fd()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        return os.open(directory, flags)
+    except (OSError, ValueError) as exc:
+        raise CliError(error_code, f"Cannot safely open directory {str(directory)!r}") from exc
+
+
+def _open_at(root_fd: int, name: str, stack: ExitStack) -> int:
+    parts = name.split("/")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = root_fd
+    for directory in parts[:-1]:
+        parent = os.open(directory, flags | os.O_DIRECTORY, dir_fd=parent)
+        stack.callback(os.close, parent)
+    fd = os.open(parts[-1], flags, dir_fd=parent)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise CliError("BUNDLE_FILE_UNSAFE", f"{name!r} must be a regular file")
+    return fd
+
+
+def read_at(root_fd: int, name: str, limit: int) -> bytes:
+    """Read a regular file under root_fd without following symlinks."""
+    with ExitStack() as stack:
+        try:
+            fd = _open_at(root_fd, name, stack)
+            info = os.fstat(fd)
+            if info.st_size > limit:
+                raise CliError(
+                    "BUNDLE_FILE_TOO_LARGE", f"{name!r} exceeds {limit} bytes"
+                )
+            data = bytearray()
+            while chunk := os.read(fd, min(65536, limit + 1 - len(data))):
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise CliError(
+                        "BUNDLE_FILE_TOO_LARGE", f"{name!r} exceeds {limit} bytes"
+                    )
+        except FileNotFoundError:
+            raise
+        except CliError:
+            raise
+        except OSError as exc:
+            raise CliError(
+                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}"
+            ) from exc
+    return bytes(data)
+
+
+def sha256_at(root_fd: int, name: str, limit: int | None = None) -> str:
+    """Stream-compute SHA-256 hex digest of a regular file under root_fd."""
+    with ExitStack() as stack:
+        try:
+            fd = _open_at(root_fd, name, stack)
+            info = os.fstat(fd)
+            if limit is not None and info.st_size > limit:
+                raise CliError(
+                    "BUNDLE_FILE_TOO_LARGE", f"{name!r} exceeds {limit} bytes"
+                )
+            hasher = hashlib.sha256()
+            total = 0
+            while chunk := os.read(fd, 65536):
+                total += len(chunk)
+                if limit is not None and total > limit:
+                    raise CliError(
+                        "BUNDLE_FILE_TOO_LARGE", f"{name!r} exceeds {limit} bytes"
+                    )
+                hasher.update(chunk)
+        except FileNotFoundError:
+            raise
+        except CliError:
+            raise
+        except OSError as exc:
+            raise CliError(
+                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}"
+            ) from exc
+    return hasher.hexdigest()
+
+
+def required_file(root_fd: int, name: str, limit: int) -> bytes:
+    """Read a required regular file under root_fd or raise BUNDLE_FILE_MISSING."""
+    try:
+        return read_at(root_fd, name, limit)
+    except FileNotFoundError as exc:
+        raise CliError("BUNDLE_FILE_MISSING", f"Missing {name!r}") from exc
+
+
+def read_regular_file(path: Path, limit: int, error_code: str, label: str) -> bytes:
+    """Read an arbitrary path safely without following symlinks."""
+    require_posix_dir_fd()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise CliError(error_code, f"Missing {label}: {str(path)!r}") from exc
+    except OSError as exc:
+        raise CliError(error_code, f"Cannot safely read {label}: {str(path)!r}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise CliError(error_code, f"{label} must be a regular file")
+        if info.st_size > limit:
+            raise CliError(error_code, f"{label} exceeds {limit} bytes")
+        data = bytearray()
+        while chunk := os.read(fd, min(65536, limit + 1 - len(data))):
+            data.extend(chunk)
+            if len(data) > limit:
+                raise CliError(error_code, f"{label} exceeds {limit} bytes")
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
+def write_regular_file(path: Path, data: bytes, error_code: str) -> None:
+    """Atomically write bytes to path, refusing symlinks at target."""
+    if path.is_symlink():
+        raise CliError(error_code, f"Refusing symlink output target {str(path)!r}")
+    if path.parent and not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(tmp_path, flags, 0o644)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise CliError(error_code, f"Cannot write {str(path)!r}: {exc}") from exc
+
+
+def parse_manifest(raw: bytes, required: Sequence[str] = ()) -> dict[str, str]:
+    """Parse MANIFEST.sha256 entries while rejecting traversal and duplicate paths."""
+    try:
+        manifest = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CliError(
+            "MANIFEST_UTF8_INVALID", "MANIFEST.sha256 must contain valid UTF-8"
+        ) from exc
+
+    entries: dict[str, str] = {}
+    for line_number, line in enumerate(manifest.splitlines(), start=1):
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 2 or not SHA256_HEX.fullmatch(fields[0]):
+            raise CliError(
+                "MANIFEST_ENTRY_INVALID",
+                f"Invalid digest or path on line {line_number}",
+            )
+        digest, name = fields
+        if (
+            name.startswith("~")
+            or "\\" in name
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            or any(part in ("", ".", "..") for part in name.split("/"))
+        ):
+            raise CliError("UNSAFE_MANIFEST_PATH", f"Unsafe path on line {line_number}")
+        if name in entries:
+            raise CliError(
+                "DUPLICATE_MANIFEST_ENTRY", f"Duplicate manifest path {name!r}"
+            )
+        entries[name] = digest
+
+    for req in required:
+        if req not in entries:
+            raise CliError("MANIFEST_ENTRY_MISSING", f"Missing digest for {req}")
+    if not entries:
+        raise CliError("MANIFEST_EMPTY", "MANIFEST.sha256 contains no file entries")
+    return entries
+
+
+def _is_excluded(rel: str, name: str, excludes: Sequence[str]) -> bool:
+    if name in DEFAULT_MANIFEST_EXCLUDES or rel in DEFAULT_MANIFEST_EXCLUDES:
+        return True
+    return any(
+        fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) for pat in excludes
+    )
+
+
+def walk_regular_files(
+    root_fd: int,
+    *,
+    excludes: Sequence[str] = (),
+    extra_skip_relpaths: Iterable[str] = (),
+) -> list[str]:
+    """Walk directory descriptor safely without following symlinks; return sorted relpaths."""
+    skip_set = set(extra_skip_relpaths)
+    collected: list[str] = []
+
+    def _walk(dir_fd: int, prefix: str) -> None:
+        with os.scandir(dir_fd) as entries:
+            items = sorted(entries, key=lambda e: e.name)
+        for entry in items:
+            name = entry.name
+            rel = f"{prefix}/{name}" if prefix else name
+            if rel in skip_set or _is_excluded(rel, name, excludes):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                raise CliError(
+                    "MANIFEST_FILE_UNREADABLE", f"Cannot inspect {rel!r}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise CliError(
+                    "MANIFEST_SYMLINK_REJECTED", f"Refusing symlink {rel!r}"
+                )
+            if stat.S_ISDIR(st.st_mode):
+                sub_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    _walk(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                collected.append(rel)
+            else:
+                raise CliError(
+                    "MANIFEST_FILE_UNSAFE", f"{rel!r} must be a regular file or directory"
+                )
+
+    _walk(root_fd, "")
+    return sorted(collected)
+
+
+def build_signature_envelope(manifest: bytes, privkey_path: Path) -> bytes:
+    """Sign MANIFEST.sha256 bytes using optional cryptography Ed25519 key."""
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+            load_pem_private_key,
+        )
+    except ImportError as exc:
+        raise CliError(
+            "CRYPTOGRAPHY_REQUIRED",
+            "Install quorumproof-verify[cryptography] to use --sign-key",
+        ) from exc
+
+    pem_bytes = read_regular_file(
+        privkey_path, 65536, "PRIVKEY_INVALID", "Ed25519 private key PEM"
+    )
+    try:
+        key = load_pem_private_key(pem_bytes, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise CliError(
+            "PRIVKEY_INVALID", "Supply an unencrypted Ed25519 private key PEM"
+        ) from exc
+    if not isinstance(key, Ed25519PrivateKey):
+        raise CliError(
+            "PRIVKEY_ALGORITHM_MISMATCH", "Expected an Ed25519 private key PEM"
+        )
+
+    pub_pem = key.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+    )
+    key_id = "ed25519:" + sha256_bytes(pub_pem.strip())[:16]
+    manifest_digest = sha256_bytes(manifest)
+    payload = {
+        "alg": "ed25519",
+        "key_id": key_id,
+        "manifest_sha256": manifest_digest,
+        "purpose": ENVELOPE_PURPOSE,
+        "schema": ENVELOPE_SCHEMA,
+    }
+    signature = key.sign(SIGNATURE_DOMAIN + canonical_json(payload))
+    envelope = {
+        "schema": ENVELOPE_SCHEMA,
+        "purpose": ENVELOPE_PURPOSE,
+        "manifest_sha256": manifest_digest,
+        "signatures": [
+            {
+                "alg": "ed25519",
+                "key_id": key_id,
+                "sig_b64": base64.b64encode(signature).decode("ascii"),
+            }
+        ],
+    }
+    return (json.dumps(envelope, indent=2) + "\n").encode("utf-8")
+
+
+def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes, bytes]:
+    envelope = json_object(raw, "ENVELOPE_INVALID_JSON", ENVELOPE)
+    if (
+        envelope.get("schema") != ENVELOPE_SCHEMA
+        or envelope.get("purpose") != ENVELOPE_PURPOSE
+    ):
+        raise CliError(
+            "ENVELOPE_FORMAT_INVALID", "Unexpected signature envelope schema or purpose"
+        )
+    manifest_digest = sha256_bytes(manifest)
+    if envelope.get("manifest_sha256") != manifest_digest:
+        raise CliError(
+            "ENVELOPE_MANIFEST_SHA256_MISMATCH", "Envelope manifest digest differs", 1
+        )
+
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list) or not signatures:
+        raise CliError(
+            "ENVELOPE_SIGNATURES_MISSING", "Envelope must contain signatures"
+        )
+
+    by_algorithm: dict[str, dict[str, str]] = {}
+    for entry in signatures:
+        if not isinstance(entry, dict) or any(
+            not isinstance(entry.get(field), str) or not entry[field]
+            for field in ("alg", "key_id", "sig_b64")
+        ):
+            raise CliError("ENVELOPE_SIGNATURE_INVALID", "Invalid signature entry")
+        algorithm = entry["alg"].lower()
+        if algorithm in by_algorithm:
+            raise CliError(
+                "ENVELOPE_DUPLICATE_ALG", f"Duplicate envelope algorithm {algorithm!r}"
+            )
+        by_algorithm[algorithm] = entry
+
+    ed25519 = by_algorithm.get("ed25519")
+    if ed25519 is None:
+        raise CliError(
+            "ENVELOPE_MISSING_ED25519_SIGNATURE", "Envelope lacks an Ed25519 signature"
+        )
+    key_id = "ed25519:" + sha256_bytes(pem.strip())[:16]
+    if ed25519["key_id"] != key_id:
+        raise CliError(
+            "ED25519_KEY_ID_MISMATCH",
+            "Envelope key ID differs from the supplied PEM",
+            1,
+        )
+    try:
+        signature = base64.b64decode(ed25519["sig_b64"], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise CliError(
+            "ED25519_SIGNATURE_ENCODING_INVALID", "Expected base64 signature bytes"
+        ) from exc
+
+    payload = {
+        "alg": "ed25519",
+        "key_id": key_id,
+        "manifest_sha256": manifest_digest,
+        "purpose": ENVELOPE_PURPOSE,
+        "schema": ENVELOPE_SCHEMA,
+    }
+    return SIGNATURE_DOMAIN + canonical_json(payload), signature
+
+
+def verify_signature(
+    root_fd: int, manifest: bytes, pubkey: Path, allow_legacy: bool
+) -> None:
+    """Verify Ed25519 signature on MANIFEST.sha256 using optional cryptography extra."""
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except ImportError as exc:
+        raise CliError(
+            "CRYPTOGRAPHY_REQUIRED",
+            "Install quorumproof-verify[cryptography] to use --pubkey",
+        ) from exc
+
+    pem = read_regular_file(
+        pubkey, 65536, "PUBKEY_INVALID", "Ed25519 public key PEM"
+    )
+    try:
+        key = load_pem_public_key(pem)
+    except (ValueError, UnsupportedAlgorithm) as exc:
+        raise CliError(
+            "PUBKEY_INVALID", "Supply a readable Ed25519 public key PEM"
+        ) from exc
+    if not isinstance(key, Ed25519PublicKey):
+        raise CliError(
+            "PUBKEY_ALGORITHM_MISMATCH", "Expected an Ed25519 public key PEM"
+        )
+
+    try:
+        envelope = read_at(root_fd, ENVELOPE, 512 * 1024)
+    except FileNotFoundError as exc:
+        if not allow_legacy:
+            raise CliError(
+                "LEGACY_SIG_DISALLOWED_BY_POLICY", f"Missing {ENVELOPE}"
+            ) from exc
+        payload = manifest
+        signature = required_file(root_fd, LEGACY_SIGNATURE, 128)
+    else:
+        payload, signature = _envelope_signature(envelope, manifest, pem)
+
+    if len(signature) != 64:
+        raise CliError(
+            "ED25519_SIGNATURE_LENGTH_INVALID", "Ed25519 signatures contain 64 bytes"
+        )
+    try:
+        key.verify(signature, payload)
+    except InvalidSignature as exc:
+        raise CliError(
+            "ED25519_SIGNATURE_INVALID", "Ed25519 signature does not match", 1
+        ) from exc
