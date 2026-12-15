@@ -1,0 +1,37 @@
+{
+  "backend": "cpu-stdlib",
+  "by_domain": {
+    "edi834_premium": {
+      "cases": 24885,
+      "dotnet_vs_sql_drift": 592,
+      "float_vs_sql_drift": 598
+    },
+    "erp_invoice_tax": {
+      "cases": 24948,
+      "dotnet_vs_sql_drift": 554,
+      "float_vs_sql_drift": 588
+    },
+    "fx_settlement": {
+      "cases": 25194,
+      "dotnet_vs_sql_drift": 576,
+      "float_vs_sql_drift": 607
+    },
+    "payroll_withholding": {
+      "cases": 24973,
+      "dotnet_vs_sql_drift": 566,
+      "float_vs_sql_drift": 617
+    }
+  },
+  "cases": 100000,
+  "cumulative_abs_dotnet_sql_drift_usd": "22.88",
+  "dotnet_vs_sql_drift_cases": 2288,
+  "dotnet_vs_sql_drift_rate_pct": 2.288,
+  "elapsed_s": 0.444,
+  "float64_vs_sql_drift_cases": 2410,
+  "float64_vs_sql_drift_rate_pct": 2.41,
+  "license": "MIT",
+  "merkle_root_sha256": "b5c8871c4419c5257ca3c4a2e3a69e5f9034ed36a0dd318e48d1807eb3b823ba",
+  "provenance": "synthetic",
+  "schema": "quorumproof.silent_corruption_corpus.v1",
+  "seed": 20261215
+}

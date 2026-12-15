@@ -1,0 +1,34 @@
+{
+  "name": "quorumproof-verify",
+  "version": "0.1.0",
+  "description": "Deterministic zero-LLM verification CLI (stdlib SHA-256/MANIFEST.sha256, optional cryptography extra for Ed25519, .NET vs SQL Server rounding tie-outs) and free read-only Streamable HTTP MCP server (com.quorumproof/quorumproof-mcp).",
+  "author": {
+    "name": "QuorumProof",
+    "url": "https://quorumproof.com"
+  },
+  "homepage": "https://quorumproof.com/docs/",
+  "repository": "https://github.com/Quorum-Proof/quorumproof-verify",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "verification",
+    "ed25519",
+    "sha256",
+    "database-migration",
+    "sql-server",
+    "dotnet",
+    "cybersecurity",
+    "audit"
+  ],
+  "mcpServers": {
+    "quorumproof": {
+      "type": "http",
+      "url": "https://quorumproof.com/mcp",
+      "description": "Free, no-signup read-only Streamable HTTP MCP server with 8 deterministic verification tools."
+    }
+  },
+  "skills": [
+    "skills/quorumproof-verify/SKILL.md"
+  ]
+}
