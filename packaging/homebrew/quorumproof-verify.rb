@@ -15,10 +15,14 @@ class QuorumproofVerify < Formula
 
   def caveats
     <<~EOS
-      This base formula installs the zero-dependency stdlib SHA-256 verifier and
-      .NET vs SQL rounding audit CLI. For Ed25519 signature verification, install
-      the optional cryptography extra via pip:
-        pip install 'quorumproof-verify[ed25519]'
+      This Homebrew formula installs the zero-dependency stdlib SHA-256 verifier
+      and .NET vs SQL rounding audit CLI inside Homebrew's isolated virtualenv.
+      Ed25519 signature verification is not enabled in the Homebrew binary.
+      To enable Ed25519 verification, install into a separate virtualenv and
+      invoke that environment's CLI directly:
+        python3 -m venv ~/.venvs/quorumproof-verify
+        ~/.venvs/quorumproof-verify/bin/pip install 'quorumproof-verify[cryptography] @ https://github.com/Quorum-Proof/quorumproof-verify/archive/refs/tags/v0.1.0.tar.gz'
+        ~/.venvs/quorumproof-verify/bin/quorumproof-verify --help
     EOS
   end
 
