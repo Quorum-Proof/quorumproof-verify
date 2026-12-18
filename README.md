@@ -108,6 +108,30 @@ Exposed offline tools:
 - `verify_manifest_directory`: Symlink-safe offline `MANIFEST.sha256` verification using `dir_fd` + `O_NOFOLLOW`.
 - `reconcile_multiset_rows`: Exact multiset (`GROUP BY` / `EXCEPT ALL`) comparison detecting swapped duplicate rows.
 
+### Connecting from Codex CLI & Claude Code
+
+This repository also ships `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, and `.mcp.json`.
+
+Connect the local zero-egress stdio server:
+
+```bash
+# Codex CLI (local offline stdio)
+codex mcp add quorumproof-local -- quorumproof-verify mcp
+
+# Claude Code (local offline stdio)
+claude mcp add quorumproof-local -- quorumproof-verify mcp
+```
+
+Or connect the free, no-signup read-only public Streamable HTTP endpoint (`com.quorumproof/quorumproof-mcp`):
+
+```bash
+# Codex CLI (public Streamable HTTP)
+codex mcp add quorumproof --url https://quorumproof.com/mcp
+
+# Claude Code (public Streamable HTTP)
+claude mcp add --transport http quorumproof https://quorumproof.com/mcp
+```
+
 ## Exit Codes
 
 - `0`: Verification passed, or rounding input has zero drift (or `--no-fail-on-drift` was set).
