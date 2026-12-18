@@ -877,6 +877,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Return exit 0 instead of 1 when valid input contains rounding drift",
     )
 
+    commands.add_parser(
+        "mcp",
+        help="Run offline stdlib-only MCP JSON-RPC 2.0 server over stdio",
+        allow_abbrev=False,
+    )
+
     for command in (bundle, rounding, m_create, m_verify):
         command.add_argument(
             "--json",
@@ -929,6 +935,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.manifest_action == "create":
                 return _manifest_create(args)
             return _manifest_verify(args)
+        if args.command == "mcp":
+            from .mcp_server import serve_stdio
+
+            return serve_stdio()
         return _rounding(args)
     except CliError as exc:
         strict = (

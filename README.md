@@ -92,6 +92,22 @@ quorumproof-verify bundle ./evidence-dir \
 quorumproof-verify bundle ./evidence-dir --pubkey trusted-ed25519.pub.pem --release-policy --strict --json
 ```
 
+## 4. Offline Local MCP Stdio Server
+
+Run a local, zero-egress Model Context Protocol (MCP) server over stdio with zero third-party dependencies:
+
+```bash
+quorumproof-verify mcp
+# or via Docker:
+docker build -t quorumproof-verify-mcp .
+docker run -i --rm quorumproof-verify-mcp
+```
+
+Exposed offline tools:
+- `compare_rounding`: Exact decimal comparison of `.NET` (`MidpointRounding.ToEven`) vs SQL Server (`ROUND()`) for single pairs or batches.
+- `verify_manifest_directory`: Symlink-safe offline `MANIFEST.sha256` verification using `dir_fd` + `O_NOFOLLOW`.
+- `reconcile_multiset_rows`: Exact multiset (`GROUP BY` / `EXCEPT ALL`) comparison detecting swapped duplicate rows.
+
 ## Exit Codes
 
 - `0`: Verification passed, or rounding input has zero drift (or `--no-fail-on-drift` was set).
