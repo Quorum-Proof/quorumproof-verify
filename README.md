@@ -80,6 +80,16 @@ quorumproof-verify bundle ./evidence-dir --json
 
 # Signed integrity verification (exits 0 when crypto/chain integrity holds; gate CI on JSON verdict == PASS_READY_FOR_RELEASE)
 quorumproof-verify bundle ./evidence-dir --pubkey trusted-ed25519.pub.pem --strict --json
+
+# Dual classical + Category-5 FIPS-205 SLH-DSA witness verification (uses trusted system OpenSSL 3.5+)
+quorumproof-verify bundle ./evidence-dir \
+  --pubkey trusted-ed25519.pub.pem \
+  --slh-dsa-pubkey trusted-slh-dsa.pub.pem \
+  --require-slh-dsa \
+  --strict --json
+
+# Release policy gate (fails closed with exit 3 until tripwire anchor verification is supported)
+quorumproof-verify bundle ./evidence-dir --pubkey trusted-ed25519.pub.pem --release-policy --strict --json
 ```
 
 ## Exit Codes

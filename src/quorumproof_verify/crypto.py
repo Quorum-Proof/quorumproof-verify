@@ -7,9 +7,11 @@ import binascii
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import stat
+import subprocess
 import tempfile
 import unicodedata
 from collections import Counter
@@ -27,6 +29,37 @@ ENVELOPE_SCHEMA = "quorumproof.sig-envelope/2"
 ENVELOPE_PURPOSE = "quorumproof.manifest.v2"
 SIGNATURE_DOMAIN = b"QUORUMPROOF-MANIFEST-V2\x00"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+ALLOWED_ML_DSA_ALGS: dict[str, int] = {
+    "ml-dsa-44": 2420,
+    "ml-dsa-65": 3309,
+    "ml-dsa-87": 4627,
+}
+ALLOWED_SLH_DSA_ALGS: dict[str, int] = {
+    "slh-dsa-sha2-256f": 49856,
+    "slh-dsa-sha2-256s": 29792,
+    "slh-dsa-shake-256f": 49856,
+    "slh-dsa-shake-256s": 29792,
+}
+ALLOWED_ENVELOPE_ALGS: frozenset[str] = frozenset(
+    {"ed25519", "ecdsa-p521-sha512"}
+    | set(ALLOWED_ML_DSA_ALGS)
+    | set(ALLOWED_SLH_DSA_ALGS)
+)
+_SLH_SPKI_PREFIX_TO_ALG: dict[bytes, str] = {
+    bytes.fromhex("3050300b0609608648016503040319034100"): "slh-dsa-sha2-256f",
+    bytes.fromhex("3050300b0609608648016503040318034100"): "slh-dsa-sha2-256s",
+    bytes.fromhex("3050300b060960864801650304031f034100"): "slh-dsa-shake-256f",
+    bytes.fromhex("3050300b060960864801650304031e034100"): "slh-dsa-shake-256s",
+}
+TRUSTED_OPENSSL_PATHS: tuple[str, ...] = (
+    "/opt/homebrew/opt/openssl@4/bin/openssl",
+    "/opt/homebrew/opt/openssl@3.5/bin/openssl",
+    "/opt/homebrew/bin/openssl",
+    "/usr/local/bin/openssl",
+    "/usr/bin/openssl",
+)
+MAX_SLH_SIG_B64_CHARS = 131072
 
 DEFAULT_VCS_EXCLUDES = frozenset(
     {
@@ -108,13 +141,21 @@ def _reject_constant(value: str) -> NoReturn:
     raise ValueError(f"Invalid JSON constant {value}")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number {value}")
+    return number
+
+
 def json_object(raw: bytes, code: str, name: str) -> dict[str, Any]:
-    """Decode strict UTF-8 JSON object rejecting duplicate keys and NaN/Infinity."""
+    """Decode strict UTF-8 JSON object rejecting duplicate keys and non-finite numbers."""
     try:
         value = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
+            parse_float=_finite_float,
         )
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CliError(code, f"{name}: {exc}") from exc
@@ -185,8 +226,8 @@ def read_at(root_fd: int, name: str, limit: int) -> bytes:
     return bytes(data)
 
 
-def sha256_at(root_fd: int, name: str, limit: int | None = None) -> str:
-    """Stream-compute SHA-256 hex digest of a regular file under root_fd."""
+def sha256_at_with_size(root_fd: int, name: str, limit: int | None = None) -> tuple[str, int]:
+    """Stream-compute SHA-256 hex digest and byte count of a regular file under root_fd."""
     with ExitStack() as stack:
         try:
             fd = _open_at(root_fd, name, stack)
@@ -212,7 +253,13 @@ def sha256_at(root_fd: int, name: str, limit: int | None = None) -> str:
             raise CliError(
                 "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}"
             ) from exc
-    return hasher.hexdigest()
+    return hasher.hexdigest(), total
+
+
+def sha256_at(root_fd: int, name: str, limit: int | None = None) -> str:
+    """Stream-compute SHA-256 hex digest of a regular file under root_fd."""
+    digest, _ = sha256_at_with_size(root_fd, name, limit=limit)
+    return digest
 
 
 def required_file(root_fd: int, name: str, limit: int) -> bytes:
@@ -509,7 +556,7 @@ def build_signature_envelope(manifest: bytes, privkey_path: Path) -> bytes:
     return (json.dumps(envelope, indent=2) + "\n").encode("utf-8")
 
 
-def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes, bytes]:
+def _parse_envelope(raw: bytes, manifest: bytes) -> tuple[str, dict[str, dict[str, str]]]:
     envelope = json_object(raw, "ENVELOPE_INVALID_JSON", ENVELOPE)
     if (
         envelope.get("schema") != ENVELOPE_SCHEMA
@@ -537,13 +584,28 @@ def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes,
             for field in ("alg", "key_id", "sig_b64")
         ):
             raise CliError("ENVELOPE_SIGNATURE_INVALID", "Invalid signature entry")
-        algorithm = entry["alg"].lower()
+        raw_alg = entry["alg"]
+        algorithm = raw_alg.lower()
+        if algorithm not in ALLOWED_ENVELOPE_ALGS:
+            raise CliError(
+                "ENVELOPE_UNKNOWN_ALG",
+                f"Unsupported envelope signature algorithm {raw_alg!r}",
+            )
         if algorithm in by_algorithm:
             raise CliError(
                 "ENVELOPE_DUPLICATE_ALG", f"Duplicate envelope algorithm {algorithm!r}"
             )
+        if raw_alg != algorithm:
+            raise CliError(
+                "ENVELOPE_ALGORITHM_CASE_INVALID",
+                f"Envelope algorithm {raw_alg!r} must be lowercase",
+            )
         by_algorithm[algorithm] = entry
+    return manifest_digest, by_algorithm
 
+
+def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes, bytes]:
+    manifest_digest, by_algorithm = _parse_envelope(raw, manifest)
     ed25519 = by_algorithm.get("ed25519")
     if ed25519 is None:
         raise CliError(
@@ -573,6 +635,176 @@ def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes,
     return SIGNATURE_DOMAIN + canonical_json(payload), signature
 
 
+def _parse_single_public_key_pem(pem_bytes: bytes) -> bytes:
+    """Strictly parse a single ASCII PEM PUBLIC KEY block with zero extra data."""
+    if pem_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("PEM BOM rejected")
+    try:
+        text = pem_bytes.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("PEM must be ASCII") from exc
+    begin = "-----BEGIN PUBLIC KEY-----"
+    end = "-----END PUBLIC KEY-----"
+    if not text.startswith(begin) or not text.endswith(end):
+        raise ValueError("Invalid PEM boundary")
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise ValueError("Multiple PEM blocks rejected")
+    body = "".join(text[len(begin) : -len(end)].split())
+    if not body:
+        raise ValueError("Empty PEM body")
+    return base64.b64decode(body, validate=True)
+
+
+def _find_trusted_openssl() -> str:
+    """Resolve OpenSSL strictly from pinned trusted non-writable system paths."""
+    my_uid = os.getuid()
+    for candidate in TRUSTED_OPENSSL_PATHS:
+        try:
+            resolved = os.path.realpath(candidate)
+            st = os.lstat(resolved)
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) != 0:
+                continue
+            if st.st_uid not in (0, my_uid):
+                continue
+            parent_st = os.lstat(os.path.dirname(resolved))
+            if not stat.S_ISDIR(parent_st.st_mode) or (parent_st.st_mode & 0o022) != 0:
+                continue
+            if parent_st.st_uid not in (0, my_uid):
+                continue
+            if any(
+                (os.lstat(ancestor).st_mode & 0o002) != 0
+                for ancestor in Path(resolved).parents
+            ):
+                continue
+        except OSError:
+            continue
+        return resolved
+    raise CliError(
+        "SLH_DSA_VERIFICATION_UNAVAILABLE",
+        "No trusted OpenSSL binary found to verify SLH-DSA signatures",
+    )
+
+
+def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str:
+    """Verify Category-5 FIPS-205 SLH-DSA witness in MANIFEST.sig.json via trusted OpenSSL."""
+    pem = read_regular_file(
+        pubkey, 65536, "SLH_DSA_PUBKEY_INVALID", "SLH-DSA public key PEM"
+    )
+    try:
+        der = _parse_single_public_key_pem(pem)
+    except (ValueError, binascii.Error) as exc:
+        raise CliError(
+            "SLH_DSA_PUBKEY_INVALID", f"Invalid SLH-DSA public key PEM: {exc}"
+        ) from exc
+
+    detected_alg = _SLH_SPKI_PREFIX_TO_ALG.get(der[:18]) if len(der) == 82 else None
+    if detected_alg is None:
+        raise CliError(
+            "SLH_DSA_PUBKEY_ALGORITHM_MISMATCH",
+            "Expected a Category-5 FIPS-205 SLH-DSA public key PEM",
+        )
+
+    try:
+        envelope = read_at(root_fd, ENVELOPE, 512 * 1024)
+    except FileNotFoundError as exc:
+        raise CliError(
+            "MISSING_SLH_DSA_ENVELOPE", f"Missing {ENVELOPE} for SLH-DSA verification"
+        ) from exc
+
+    manifest_digest, by_algorithm = _parse_envelope(envelope, manifest)
+    entry = by_algorithm.get(detected_alg)
+    if entry is None:
+        raise CliError(
+            "ENVELOPE_MISSING_SLH_DSA_SIGNATURE",
+            f"Envelope lacks a {detected_alg} signature",
+        )
+
+    pem_stripped = pem.strip()
+    key_id = f"{detected_alg}:{sha256_bytes(pem_stripped)[:16]}"
+    if entry["key_id"] != key_id:
+        raise CliError(
+            "SLH_DSA_KEY_ID_MISMATCH",
+            "Envelope SLH-DSA key ID differs from the supplied PEM",
+            1,
+        )
+
+    sig_b64 = entry["sig_b64"]
+    if len(sig_b64) > MAX_SLH_SIG_B64_CHARS:
+        raise CliError(
+            "SLH_DSA_SIGNATURE_LENGTH_INVALID", "SLH-DSA signature exceeds size limit"
+        )
+    try:
+        sig_bytes = base64.b64decode(sig_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise CliError(
+            "SLH_DSA_SIGNATURE_ENCODING_INVALID", "Expected base64 SLH-DSA signature"
+        ) from exc
+
+    expected_len = ALLOWED_SLH_DSA_ALGS[detected_alg]
+    if len(sig_bytes) != expected_len:
+        raise CliError(
+            "SLH_DSA_SIGNATURE_LENGTH_INVALID",
+            f"{detected_alg} signature must be {expected_len} bytes, got {len(sig_bytes)}",
+        )
+
+    payload = {
+        "alg": detected_alg,
+        "key_id": key_id,
+        "manifest_sha256": manifest_digest,
+        "purpose": ENVELOPE_PURPOSE,
+        "schema": ENVELOPE_SCHEMA,
+    }
+    signing_bytes = SIGNATURE_DOMAIN + canonical_json(payload)
+
+    ossl = _find_trusted_openssl()
+    with tempfile.TemporaryDirectory(prefix="qp_vfy_slh_") as td:
+        os.chmod(td, 0o700)
+        pub_p = Path(td) / "pub.pem"
+        msg_p = Path(td) / "msg.bin"
+        sig_p = Path(td) / "sig.bin"
+        pub_p.write_bytes(pem_stripped + b"\n")
+        msg_p.write_bytes(signing_bytes)
+        sig_p.write_bytes(sig_bytes)
+        try:
+            proc = subprocess.run(
+                [
+                    ossl,
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    str(pub_p),
+                    "-rawin",
+                    "-in",
+                    str(msg_p),
+                    "-sigfile",
+                    str(sig_p),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "OPENSSL_CONF": "/dev/null",
+                },
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CliError(
+                "SLH_DSA_VERIFICATION_UNAVAILABLE",
+                f"Failed to invoke OpenSSL for SLH-DSA verification: {exc}",
+            ) from exc
+        if proc.returncode != 0:
+            raise CliError(
+                "SLH_DSA_SIGNATURE_INVALID",
+                "SLH-DSA signature verification failed",
+                1,
+            )
+    return detected_alg
+
+
 def verify_signature(
     root_fd: int,
     manifest: bytes,
@@ -581,7 +813,7 @@ def verify_signature(
     *,
     envelope_path: Path | None = None,
     envelope_rel: str | None = None,
-) -> None:
+) -> str:
     """Verify Ed25519 signature on MANIFEST.sha256 using optional cryptography extra."""
     try:
         from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -607,6 +839,7 @@ def verify_signature(
             "PUBKEY_ALGORITHM_MISMATCH", "Expected an Ed25519 public key PEM"
         )
 
+    suite = "ed25519"
     if envelope_path is not None:
         if envelope_rel is not None:
             envelope = required_file(root_fd, envelope_rel, 512 * 1024)
@@ -625,6 +858,7 @@ def verify_signature(
                 ) from exc
             payload = manifest
             signature = required_file(root_fd, LEGACY_SIGNATURE, 128)
+            suite = "ed25519-legacy"
         else:
             payload, signature = _envelope_signature(envelope, manifest, pem)
 
@@ -638,3 +872,4 @@ def verify_signature(
         raise CliError(
             "ED25519_SIGNATURE_INVALID", "Ed25519 signature does not match", 1
         ) from exc
+    return suite

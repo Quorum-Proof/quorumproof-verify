@@ -31,8 +31,10 @@ from .crypto import (
     read_regular_file,
     required_file,
     sha256_at,
+    sha256_at_with_size,
     sha256_bytes,
     verify_signature,
+    verify_slh_dsa_signature,
     walk_regular_files,
     write_regular_file,
 )
@@ -40,6 +42,12 @@ from .rounding import compare_rounding, run_batch_rounding
 
 CHECK_LABELS = ("check_id", "category", "invoice_or_order")
 CHECK_CENTS = ("expected_cents", "actual_cents", "delta_cents")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+MAX_BUNDLE_MANIFEST_ENTRIES = 1024
+MAX_BUNDLE_LISTED_BYTES = 256 * 1024 * 1024
+CANONICAL_VERDICT = "canonical_verdict.json"
+COMPLIANCE_FILES = frozenset({"compliance_metadata.json", "COMPLIANCE-CROSSWALK.md"})
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -47,8 +55,41 @@ class ArgumentParser(argparse.ArgumentParser):
         raise CliError("ARGUMENTS_INVALID", message)
 
 
-def _verify_chain(raw: bytes) -> str:
+def _verify_chain(
+    raw: bytes,
+    *,
+    manifest_entries: Mapping[str, str] | None = None,
+    canonical_verdict: bytes | None = None,
+) -> str:
     bundle = json_object(raw, "EVIDENCE_JSON_INVALID", EVIDENCE)
+    entries_set = set(manifest_entries or ())
+
+    if (
+        bundle.get("suite") == "soc2_iso27001_shared_controls"
+        or bundle.get("pack") == "soc2_iso27001_shared_controls"
+        or bundle.get("classification") == "INTERNAL_COMPLIANCE_EVIDENCE_PRE_EXAMINATION"
+        or bool(COMPLIANCE_FILES & entries_set)
+    ):
+        raise CliError(
+            "COMPLIANCE_SCHEMA_MISMATCH",
+            "Compliance evidence bundles require quorumproof.bundle/2 verification",
+        )
+
+    if "bundle_schema" in bundle and bundle["bundle_schema"] != "quorumproof.bundle/1":
+        raise CliError(
+            "UNSUPPORTED_BUNDLE_SCHEMA",
+            f"Unsupported bundle_schema {bundle['bundle_schema']!r}",
+        )
+
+    if "llm_calls_in_verdict_path" in bundle:
+        calls = bundle["llm_calls_in_verdict_path"]
+        if type(calls) is not int or calls != 0:
+            raise CliError(
+                "NONZERO_LLM_CALLS_IN_VERDICT_PATH",
+                "Evidence bundle must record llm_calls_in_verdict_path == 0",
+                1,
+            )
+
     checks = bundle.get("checks")
     if not isinstance(checks, list) or not checks:
         raise CliError(
@@ -66,6 +107,14 @@ def _verify_chain(raw: bytes) -> str:
         ):
             raise CliError(
                 "CHECK_TYPE_INVALID", f"Invalid evidence check at index {index}"
+            )
+        if any(
+            not (_INT64_MIN <= check[field] <= _INT64_MAX) for field in CHECK_CENTS
+        ):
+            raise CliError(
+                "CHECK_CENTS_OUT_OF_INT64_RANGE",
+                f"Check cents exceed signed 64-bit integer range at index {index}",
+                1,
             )
         if check.get("prev_hash") != previous:
             raise CliError(
@@ -121,39 +170,118 @@ def _verify_chain(raw: bytes) -> str:
         raise CliError(
             "VERDICT_MISMATCH", "Summary verdict differs from evidence checks", 1
         )
+
+    if bundle.get("pack") == "finance_recon":
+        if CANONICAL_VERDICT not in entries_set or canonical_verdict is None:
+            raise CliError(
+                "MISSING_CANONICAL_VERDICT",
+                "finance_recon requires canonical_verdict.json pinned in MANIFEST.sha256",
+            )
+        input_ctx = bundle.get("input_context")
+        expected_cv_sha = (
+            input_ctx.get("canonical_verdict_sha256")
+            if isinstance(input_ctx, dict)
+            else None
+        )
+        actual_cv_sha = sha256_bytes(canonical_verdict)
+        if not isinstance(expected_cv_sha, str) or expected_cv_sha != actual_cv_sha:
+            raise CliError(
+                "CANONICAL_VERDICT_DIGEST_MISMATCH",
+                "canonical_verdict.json digest does not match evidence_bundle.json",
+                1,
+            )
+        cv_doc = json_object(
+            canonical_verdict, "CANONICAL_VERDICT_INVALID_JSON", CANONICAL_VERDICT
+        )
+        cv_sum = cv_doc.get("summary") if isinstance(cv_doc.get("summary"), dict) else {}
+        if (
+            cv_doc.get("pack") != "finance_recon"
+            or cv_doc.get("verdict") != verdict
+            or any(
+                type(cv_sum.get(k)) is not int
+                or type(summary.get(k)) is not int
+                or cv_sum[k] != summary[k]
+                for k in ("passed", "failed", "total_checks")
+            )
+        ):
+            raise CliError(
+                "CANONICAL_VERDICT_PARITY_MISMATCH",
+                "canonical_verdict.json disagrees with evidence_bundle.json",
+                1,
+            )
     return verdict
 
 
 def _bundle(args: argparse.Namespace) -> int:
     if args.allow_legacy_sig and args.pubkey is None:
         raise CliError("ARGUMENTS_INVALID", "--allow-legacy-sig requires --pubkey")
+    if args.require_slh_dsa and args.slh_dsa_pubkey is None:
+        raise CliError(
+            "SLH_DSA_PUBKEY_REQUIRED_BY_POLICY",
+            "--require-slh-dsa requires --slh-dsa-pubkey",
+        )
 
     root_fd = open_dir_nofollow(args.directory)
     try:
         manifest = required_file(root_fd, MANIFEST, 4 * 1024 * 1024)
         entries = parse_manifest(manifest, required=(EVIDENCE, SIGNOFF))
+        if len(entries) > MAX_BUNDLE_MANIFEST_ENTRIES:
+            raise CliError(
+                "MANIFEST_ENTRY_LIMIT",
+                f"MANIFEST.sha256 exceeds {MAX_BUNDLE_MANIFEST_ENTRIES} entries",
+            )
+        remaining = MAX_BUNDLE_LISTED_BYTES
         evidence = b""
+        canonical_verdict: bytes | None = None
         for name, expected in entries.items():
+            file_limit = min(64 * 1024 * 1024, remaining)
             if name == EVIDENCE:
-                evidence = required_file(root_fd, name, 64 * 1024 * 1024)
+                evidence = required_file(root_fd, name, file_limit)
                 actual = sha256_bytes(evidence)
+                consumed = len(evidence)
+            elif name == CANONICAL_VERDICT:
+                canonical_verdict = required_file(root_fd, name, file_limit)
+                actual = sha256_bytes(canonical_verdict)
+                consumed = len(canonical_verdict)
             else:
                 try:
-                    actual = sha256_at(root_fd, name, limit=64 * 1024 * 1024)
+                    actual, consumed = sha256_at_with_size(
+                        root_fd, name, limit=file_limit
+                    )
                 except FileNotFoundError as exc:
                     raise CliError(
                         "BUNDLE_FILE_MISSING", f"Missing {name!r}"
                     ) from exc
+            remaining -= consumed
             if actual != expected:
                 raise CliError("DIGEST_MISMATCH", f"SHA-256 mismatch for {name!r}", 1)
-        verdict = _verify_chain(evidence)
+        verdict = _verify_chain(
+            evidence,
+            manifest_entries=entries,
+            canonical_verdict=canonical_verdict,
+        )
+        suites_verified: list[str] = []
         if args.pubkey is not None:
-            verify_signature(root_fd, manifest, args.pubkey, args.allow_legacy_sig)
+            suites_verified.append(
+                verify_signature(root_fd, manifest, args.pubkey, args.allow_legacy_sig)
+            )
+        if args.slh_dsa_pubkey is not None:
+            suites_verified.append(
+                verify_slh_dsa_signature(root_fd, manifest, args.slh_dsa_pubkey)
+            )
     finally:
         os.close(root_fd)
 
-    signed = args.pubkey is not None
-    # Reserve PASS_READY_FOR_RELEASE strictly for Ed25519 signature-verified bundles;
+    if args.release_policy:
+        raise CliError(
+            "RELEASE_POLICY_UNSATISFIED",
+            "Release policy requires classical + Category-5 SLH-DSA + signed tripwire anchor; "
+            "this verifier cannot verify a tripwire anchor",
+            3,
+        )
+
+    signed = bool(suites_verified)
+    # Reserve PASS_READY_FOR_RELEASE strictly for signature-verified bundles;
     # unsigned hash-chain checks report INTEGRITY_OK_UNSIGNED so forged manifests cannot pass as release-ready.
     effective_verdict = (
         verdict
@@ -163,12 +291,17 @@ def _bundle(args: argparse.Namespace) -> int:
     result = {
         "files_verified": len(entries),
         "signature_verified": signed,
+        "suites_verified": suites_verified,
+        "release_authorized": False,
         "verdict": effective_verdict,
         "bundle_verdict": verdict,
     }
-    signature = (
-        "Ed25519 signature verified" if signed else "unsigned SHA-256 integrity only"
-    )
+    if not signed:
+        signature = "unsigned SHA-256 integrity only"
+    elif suites_verified == ["ed25519"] or suites_verified == ["ed25519-legacy"]:
+        signature = "Ed25519 signature verified"
+    else:
+        signature = f"{' + '.join(suites_verified)} signature verified"
     message = (
         f"Verified {len(entries)} files ({signature}). Verdict {effective_verdict}."
     )
@@ -571,6 +704,22 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PEM",
         help="Verify with a trusted Ed25519 public key (requires [cryptography])",
+    )
+    bundle.add_argument(
+        "--slh-dsa-pubkey",
+        type=Path,
+        metavar="PEM",
+        help="Verify a Category-5 FIPS-205 SLH-DSA witness with a trusted public key PEM",
+    )
+    bundle.add_argument(
+        "--require-slh-dsa",
+        action="store_true",
+        help="Fail closed unless a valid Category-5 FIPS-205 SLH-DSA witness is verified",
+    )
+    bundle.add_argument(
+        "--release-policy",
+        action="store_true",
+        help="Enforce full release policy (classical + Category-5 SLH-DSA + tripwire anchor); fails closed without tripwire support",
     )
     bundle.add_argument(
         "--allow-legacy-sig",
