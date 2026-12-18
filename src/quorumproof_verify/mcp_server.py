@@ -37,6 +37,7 @@ from .crypto import (
 from .rounding import compare_rounding_values
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 SERVER_NAME = "quorumproof-verify"
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per JSON-RPC message
 MAX_BATCH_ROWS = 10000
@@ -65,8 +66,8 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
-                            "amount": {"type": ["string", "number"]},
-                            "rate": {"type": ["string", "number"]},
+                            "amount": {"type": "string"},
+                            "rate": {"type": "string"},
                         },
                         "required": ["amount", "rate"],
                     },
@@ -148,8 +149,13 @@ def _tool_compare_rounding(args: Mapping[str, Any]) -> dict[str, Any]:
         for idx, item in enumerate(rows_in, start=1):
             if not isinstance(item, Mapping) or "amount" not in item or "rate" not in item:
                 raise CliError("ARGUMENTS_INVALID", f"Row {idx} requires 'amount' and 'rate'")
+            if not isinstance(item["amount"], str) or not isinstance(item["rate"], str):
+                raise CliError(
+                    "ARGUMENTS_INVALID",
+                    f"Row {idx} 'amount' and 'rate' must be decimal strings to preserve exactness",
+                )
             row, (ex, dn, sq, dr) = compare_rounding_values(
-                str(item["amount"]), str(item["rate"]), rate_unit=rate_unit
+                item["amount"], item["rate"], rate_unit=rate_unit
             )
             if "id" in item and item["id"] is not None:
                 row["id"] = str(item["id"])
@@ -176,8 +182,13 @@ def _tool_compare_rounding(args: Mapping[str, Any]) -> dict[str, Any]:
 
     if "amount" not in args or "rate" not in args:
         raise CliError("ARGUMENTS_INVALID", "Provide 'amount' and 'rate', or 'rows'")
+    if not isinstance(args["amount"], str) or not isinstance(args["rate"], str):
+        raise CliError(
+            "ARGUMENTS_INVALID",
+            "'amount' and 'rate' must be decimal strings to preserve exactness",
+        )
     row, (_, _, _, dr) = compare_rounding_values(
-        str(args["amount"]), str(args["rate"]), rate_unit=rate_unit
+        args["amount"], args["rate"], rate_unit=rate_unit
     )
     return {"status": "drift" if dr != 0 else "pass", **row}
 
@@ -299,12 +310,13 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
             "id": None,
             "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
         }
+    has_id = "id" in msg
     req_id = msg.get("id")
     method = msg.get("method")
     params = msg.get("params")
 
-    # Notifications have no id and expect no response
-    if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+    # JSON-RPC 2.0: any request object lacking an 'id' member is a notification and gets no response
+    if not has_id:
         return None
 
     if not isinstance(method, str):
@@ -316,11 +328,16 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
 
     if method == "initialize":
         client_ver = params.get("protocolVersion") if isinstance(params, Mapping) else None
+        negotiated = (
+            client_ver
+            if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS
+            else PROTOCOL_VERSION
+        )
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": str(client_ver) if client_ver else PROTOCOL_VERSION,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
             },
@@ -375,6 +392,17 @@ def handle_message(msg: Any) -> dict[str, Any] | None:
                     "isError": True,
                 },
             }
+        except Exception:
+            err_payload = {"error": "TOOL_EXECUTION_ERROR", "message": "Tool execution failed"}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, sort_keys=True)}],
+                    "structuredContent": err_payload,
+                    "isError": True,
+                },
+            }
 
     return {
         "jsonrpc": "2.0",
@@ -392,6 +420,12 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: TextIO | None = None) -> 
         if not raw_line:
             break
         if len(raw_line) > MAX_REQUEST_BYTES:
+            # Drain the rest of the oversized line so its tail cannot be smuggled as a second request
+            if not raw_line.endswith(b"\n"):
+                while True:
+                    chunk = in_stream.readline(65536)
+                    if not chunk or chunk.endswith(b"\n"):
+                        break
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -405,17 +439,30 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: TextIO | None = None) -> 
             continue
         try:
             msg = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+            err_msg = exc.msg if isinstance(exc, json.JSONDecodeError) else "Malformed or overly nested JSON"
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc.msg}"},
+                "error": {"code": -32700, "message": f"Parse error: {err_msg}"},
             }
             out_stream.write(json.dumps(resp) + "\n")
             out_stream.flush()
             continue
 
-        resp = handle_message(msg)
+        try:
+            resp = handle_message(msg)
+        except Exception:
+            req_id = msg.get("id") if isinstance(msg, Mapping) and "id" in msg else None
+            resp = (
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": "Internal server error"},
+                }
+                if (isinstance(msg, Mapping) and "id" in msg)
+                else None
+            )
         if resp is not None:
             out_stream.write(json.dumps(resp) + "\n")
             out_stream.flush()

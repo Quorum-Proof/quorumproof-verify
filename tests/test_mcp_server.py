@@ -140,7 +140,7 @@ def test_stdio_loop_and_cli_mcp_subprocess() -> None:
     )
     out = io.StringIO()
     assert serve_stdio(io.BytesIO(payload.encode("utf-8")), out) == 0
-    lines = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+    lines = [json.loads(ln) for ln in out.getvalue().split("\n") if ln]
     assert len(lines) == 3
     assert lines[0]["id"] == 1
     assert lines[1]["error"]["code"] == -32700
@@ -159,3 +159,108 @@ def test_stdio_loop_and_cli_mcp_subprocess() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout.strip()) == {"jsonrpc": "2.0", "id": 99, "result": {}}
+
+
+def test_security_and_robustness_edge_cases(tmp_path: Path) -> None:
+    # 1. Unsupported protocolVersion falls back to server PROTOCOL_VERSION
+    init_future = handle_message({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2099-01-01"},
+    })
+    assert init_future is not None
+    assert init_future["result"]["protocolVersion"] == "2024-11-05"
+
+    # 2. Any message without 'id' is a JSON-RPC 2.0 notification (no response)
+    assert handle_message({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "ping"}}) is None
+
+    # 3. Numeric JSON inputs are rejected to preserve exact decimal arithmetic
+    bad_num = handle_message({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "compare_rounding", "arguments": {"amount": 1110.0, "rate": "5.75"}},
+    })
+    assert bad_num is not None and bad_num["result"]["isError"] is True
+    bad_batch_num = handle_message({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "compare_rounding",
+            "arguments": {"rows": [{"amount": 1110.0, "rate": "5.75"}]},
+        },
+    })
+    assert bad_batch_num is not None and bad_batch_num["result"]["isError"] is True
+
+    # 4. Negative manifest checks: nonexistent dir, missing manifest, traversal '..', absolute path, escaping symlink
+    missing_dir = handle_message({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(tmp_path / "nope")}},
+    })
+    assert missing_dir is not None and missing_dir["result"]["isError"] is True
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    no_manifest = handle_message({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(empty_dir)}},
+    })
+    assert no_manifest is not None and no_manifest["result"]["isError"] is True
+
+    trav_dir = tmp_path / "trav"
+    trav_dir.mkdir()
+    (trav_dir / "MANIFEST.sha256").write_text(("a" * 64) + "  ../escape.txt\n", encoding="utf-8")
+    trav_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(trav_dir)}},
+    })
+    assert trav_res is not None and trav_res["result"]["isError"] is True
+
+    abs_dir = tmp_path / "absdir"
+    abs_dir.mkdir()
+    (abs_dir / "MANIFEST.sha256").write_text(("a" * 64) + "  /etc/hosts\n", encoding="utf-8")
+    abs_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(abs_dir)}},
+    })
+    assert abs_res is not None and abs_res["result"]["isError"] is True
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    sym_dir = tmp_path / "symdir"
+    sym_dir.mkdir()
+    (sym_dir / "link.txt").symlink_to(outside)
+    (sym_dir / "MANIFEST.sha256").write_text(("a" * 64) + "  link.txt\n", encoding="utf-8")
+    sym_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(sym_dir)}},
+    })
+    assert sym_res is not None and sym_res["result"]["isError"] is True
+
+    # 5. Deeply nested JSON (RecursionError) and oversized line tail draining do not crash or smuggle requests
+    deep_nest = ("[" * 2500) + ("]" * 2500) + "\n"
+    oversized = (
+        '{"jsonrpc":"2.0","id":10,"method":"ping","pad":"'
+        + ("A" * (1024 * 1024 + 128))
+        + '"}\n'
+    )
+    follow_up = json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}) + "\n"
+    out = io.StringIO()
+    assert serve_stdio(io.BytesIO((deep_nest + oversized + follow_up).encode("utf-8")), out) == 0
+    resp_lines = [json.loads(ln) for ln in out.getvalue().split("\n") if ln]
+    assert len(resp_lines) == 3
+    assert resp_lines[0]["error"]["code"] in (-32700, -32600)
+    assert resp_lines[1]["error"]["code"] == -32600
+    assert resp_lines[2] == {"jsonrpc": "2.0", "id": 11, "result": {}}
