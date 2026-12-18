@@ -1,5 +1,7 @@
 # quorumproof-verify
 
+[![Quorum-Proof/quorumproof-verify MCP server](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify/badges/score.svg)](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify)
+
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/quorumproof-com-docs-390865ea/badge.svg)](https://www.tensorblock.co/mcp/servers/quorumproof-com-docs-390865ea)
 
 Offline, local CLI tools with zero network calls and zero account requirements:
@@ -131,6 +133,16 @@ codex mcp add quorumproof --url https://quorumproof.com/mcp
 # Claude Code (public Streamable HTTP)
 claude mcp add --transport http quorumproof https://quorumproof.com/mcp
 ```
+
+### Glama MCP Server Listing
+
+View [Quorum-Proof/quorumproof-verify on Glama](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify) to:
+
+- browse the server's tools and check its quality score
+- inspect the [hosted Streamable HTTP connector](https://glama.ai/mcp/connectors/com.quorumproof/quorumproof-mcp)
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
+
+[![Quorum-Proof/quorumproof-verify MCP server](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify/badges/score.svg)](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify)
 
 ## Exit Codes
 
