@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import re
 import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +17,7 @@ def _load_runner():
     spec = importlib.util.spec_from_file_location("qp_action_run_verify", ROOT / "scripts" / "run_verify.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

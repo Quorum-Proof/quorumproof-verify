@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 import urllib.parse
@@ -22,6 +23,7 @@ ADAPTER_PATH = ROOT / "integrations" / "vanta-private" / "vanta_qpb_adapter.py"
 _SPEC = importlib.util.spec_from_file_location("vanta_qpb_adapter", ADAPTER_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 adapter = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = adapter
 _SPEC.loader.exec_module(adapter)
 
 
