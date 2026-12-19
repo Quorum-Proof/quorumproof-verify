@@ -1,0 +1,89 @@
+name: 'QuorumProof Offline Evidence Verifier'
+author: 'QuorumProof'
+description: 'Verify SHA-256 and Ed25519 QuorumProof release evidence bundles completely offline for PCAOB AS 2201 and SOX 404 ITGC signoff.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  bundle-dir:
+    description: 'Path to the evidence bundle directory containing MANIFEST.sha256, evidence_bundle.json, and RELEASE-SIGNOFF.md.'
+    required: true
+  pubkey:
+    description: 'Optional path to a trusted Ed25519 public key PEM file. Required for PASS_READY_FOR_RELEASE.'
+    required: false
+    default: ''
+  allow-legacy-sig:
+    description: 'Accept raw 64-byte MANIFEST.sha256.sig files when MANIFEST.sig.json is absent.'
+    required: false
+    default: 'false'
+  fail-on-hold:
+    description: 'Exit non-zero (exit 2) when bundle integrity and signature verify cleanly but the verdict is HOLD_REGRESSION_DETECTED.'
+    required: false
+    default: 'true'
+  package-source:
+    description: 'Optional Python package spec for quorumproof-verify. Defaults to the pinned action checkout with the cryptography extra.'
+    required: false
+    default: ''
+  python-version:
+    description: 'Python version used to run quorumproof-verify (3.10 or newer).'
+    required: false
+    default: '3.12'
+  skip-install:
+    description: 'Skip pip install when quorumproof-verify is pre-installed in the runner environment.'
+    required: false
+    default: 'false'
+
+outputs:
+  verdict:
+    description: 'Verified bundle verdict (PASS_READY_FOR_RELEASE, HOLD_REGRESSION_DETECTED, INTEGRITY_OK_UNSIGNED, or TAMPER_OR_INVALID).'
+    value: ${{ steps.verify.outputs.verdict }}
+  bundle_sha256:
+    description: 'SHA-256 hex digest of MANIFEST.sha256.'
+    value: ${{ steps.verify.outputs.bundle_sha256 }}
+  chain_head_sha256:
+    description: 'SHA-256 hex digest of the evidence check chain head.'
+    value: ${{ steps.verify.outputs.chain_head_sha256 }}
+  matched_count:
+    description: 'Count of deterministic checks that matched expected values.'
+    value: ${{ steps.verify.outputs.matched_count }}
+  drift_count:
+    description: 'Count of deterministic checks with detected discrepancies.'
+    value: ${{ steps.verify.outputs.drift_count }}
+  signature_verified:
+    description: 'Boolean string (true or false) indicating whether Ed25519 signature verification succeeded.'
+    value: ${{ steps.verify.outputs.signature_verified }}
+  exit_code:
+    description: 'Exit code returned by quorumproof-verify.'
+    value: ${{ steps.verify.outputs.exit_code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      if: inputs.skip-install != 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install quorumproof-verify
+      if: inputs.skip-install != 'true'
+      shell: bash
+      env:
+        QP_PACKAGE_SOURCE: ${{ inputs.package-source }}
+      run: |
+        set -euo pipefail
+        PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}[cryptography]}"
+        python3 -m pip install --disable-pip-version-check --no-input --quiet "${PKG_SPEC}"
+
+    - name: Run strict offline verification
+      id: verify
+      shell: bash
+      env:
+        QP_BUNDLE_DIR: ${{ inputs.bundle-dir }}
+        QP_PUBKEY: ${{ inputs.pubkey }}
+        QP_ALLOW_LEGACY_SIG: ${{ inputs.allow-legacy-sig }}
+        QP_FAIL_ON_HOLD: ${{ inputs.fail-on-hold }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/scripts/run_verify.py"

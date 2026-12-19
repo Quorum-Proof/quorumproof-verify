@@ -21,3 +21,38 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install pytest ".[cryptography]"
       - run: pytest -v
+      - run: bash tests/test_action.sh
+
+  action-self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: verify-pass
+        uses: ./
+        with:
+          bundle-dir: tests/fixtures/action/pass_bundle
+          pubkey: tests/fixtures/action/demo-pub.pem
+          fail-on-hold: 'true'
+      - id: verify-hold
+        uses: ./
+        with:
+          bundle-dir: tests/fixtures/action/hold_bundle
+          pubkey: tests/fixtures/action/demo-pub.pem
+          fail-on-hold: 'false'
+          skip-install: 'true'
+      - name: Assert composite action outputs
+        env:
+          PASS_VERDICT: ${{ steps.verify-pass.outputs.verdict }}
+          PASS_SIG: ${{ steps.verify-pass.outputs.signature_verified }}
+          PASS_MATCHED: ${{ steps.verify-pass.outputs.matched_count }}
+          HOLD_VERDICT: ${{ steps.verify-hold.outputs.verdict }}
+          HOLD_DRIFT: ${{ steps.verify-hold.outputs.drift_count }}
+        run: |
+          set -euo pipefail
+          test "${PASS_VERDICT}" = "PASS_READY_FOR_RELEASE"
+          test "${PASS_SIG}" = "true"
+          test "${PASS_MATCHED}" = "8"
+          test "${HOLD_VERDICT}" = "HOLD_REGRESSION_DETECTED"
+          test "${HOLD_DRIFT}" = "3"

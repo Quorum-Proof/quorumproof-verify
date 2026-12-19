@@ -26,8 +26,20 @@ def test_initialize_ping_and_tools_list() -> None:
 
     listed = handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert listed is not None
-    names = {t["name"] for t in listed["result"]["tools"]}
-    assert names == {"compare_rounding", "verify_manifest_directory", "reconcile_multiset_rows"}
+    tools = listed["result"]["tools"]
+    names = {t["name"] for t in tools}
+    assert names == {
+        "compare_rounding",
+        "verify_manifest_directory",
+        "verify_evidence_bundle",
+        "reconcile_multiset_rows",
+    }
+    for tool in tools:
+        ann = tool["annotations"]
+        assert ann["readOnlyHint"] is True
+        assert ann["destructiveHint"] is False
+        assert ann["idempotentHint"] is True
+        assert ann["openWorldHint"] is False
 
 
 def test_tool_compare_rounding_single_and_batch() -> None:
@@ -129,6 +141,60 @@ def test_tool_verify_manifest_directory_pass_and_tamper(tmp_path: Path) -> None:
     assert bad_res is not None
     assert bad_res["result"]["structuredContent"]["status"] == "tamper"
     assert len(bad_res["result"]["structuredContent"]["mismatches"]) == 1
+
+
+def test_tool_verify_evidence_bundle_pass_hold_and_tamper() -> None:
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "action"
+    pubkey = str(fixtures / "demo-pub.pem")
+
+    pass_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 40,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(fixtures / "pass_bundle"), "pubkey_path": pubkey},
+        },
+    })
+    assert pass_res is not None and pass_res["result"]["isError"] is False
+    psc = pass_res["result"]["structuredContent"]
+    assert psc["verified"] is True
+    assert psc["verdict"] == "PASS_READY_FOR_RELEASE"
+    assert psc["signature_verified"] is True
+    assert psc["matched_count"] == 8
+    assert psc["drift_count"] == 0
+    assert psc["llm_calls_in_verdict_path"] == 0
+
+    hold_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(fixtures / "hold_bundle"), "pubkey_path": pubkey},
+        },
+    })
+    assert hold_res is not None
+    hsc = hold_res["result"]["structuredContent"]
+    assert hsc["verified"] is True
+    assert hsc["verdict"] == "HOLD_REGRESSION_DETECTED"
+    assert hsc["matched_count"] == 5
+    assert hsc["drift_count"] == 3
+
+    tamper_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(fixtures / "tampered_bundle"), "pubkey_path": pubkey},
+        },
+    })
+    assert tamper_res is not None
+    tsc = tamper_res["result"]["structuredContent"]
+    assert tsc["verified"] is False
+    assert tsc["exit_code"] == 3
+    assert tsc["error"] == "DIGEST_MISMATCH"
 
 
 def test_stdio_loop_and_cli_mcp_subprocess() -> None:

@@ -105,10 +105,45 @@ docker build -t quorumproof-verify-mcp .
 docker run -i --rm quorumproof-verify-mcp
 ```
 
-Exposed offline tools:
+Exposed offline tools (all marked `readOnlyHint: true`, `openWorldHint: false`):
 - `compare_rounding`: Exact decimal comparison of `.NET` (`MidpointRounding.ToEven`) vs SQL Server (`ROUND()`) for single pairs or batches.
 - `verify_manifest_directory`: Symlink-safe offline `MANIFEST.sha256` verification using `dir_fd` + `O_NOFOLLOW`.
+- `verify_evidence_bundle`: Full offline evidence bundle verification (`MANIFEST.sha256`, SHA-256 check chain, integer cent deltas, verdict parity, and optional Ed25519 signature via trusted PEM key).
 - `reconcile_multiset_rows`: Exact multiset (`GROUP BY` / `EXCEPT ALL`) comparison detecting swapped duplicate rows.
+
+Hardened non-root Docker MCP Catalog container (`UID 65532`, `--network=none --read-only`):
+
+```bash
+docker build -f deploy/docker-mcp/Dockerfile -t quorumproof-verify-mcp .
+docker run -i --rm --network=none --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges:true --user 65532:65532 \
+  -v "$(pwd)/evidence:/workspace/evidence:ro" \
+  quorumproof-verify-mcp
+```
+
+### Official MCP Registry Metadata
+
+- Registry namespace: `io.github.Quorum-Proof/quorumproof-verify` (`server.json`, published via GitHub Actions OIDC in `.github/workflows/publish-mcp-registry.yml`)
+- PyPI ownership linkage marker: `mcp-name: io.github.Quorum-Proof/quorumproof-verify`
+- DNS-verified Streamable HTTP namespace: `com.quorumproof/quorumproof-mcp` (`deploy/official-mcp-registry/server.com-quorumproof.json`)
+
+## 5. GitHub Action (PCAOB AS 2201 / SOX 404 ITGC Release Gate)
+
+Verify signed evidence bundles offline in any CI pipeline and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`:
+
+```yaml
+- uses: Quorum-Proof/quorumproof-verify@v1
+  with:
+    bundle-dir: ./release-evidence
+    pubkey: ./keys/release-signer-ed25519.pem
+    fail-on-hold: 'true'
+```
+
+Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, and `exit_code`. When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle blocks the release step with exit code `2`; any tamper or invalid signature fails closed with exit code `3`.
+
+## 6. Vanta Private Integration `.qpb` Evidence Adapter
+
+Sync offline-verified `.qpb` archives or bundle directories into Vanta Custom Resources (`PCAOB-AS-2201`, `SOX-404-ITGC`, `SOC2-CC8.1`) via Vanta Private Integration `client_credentials` OAuth. See [integrations/vanta-private/README.md](integrations/vanta-private/README.md).
 
 ### Connecting from Codex CLI & Claude Code
 

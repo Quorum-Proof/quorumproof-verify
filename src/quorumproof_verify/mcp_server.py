@@ -13,10 +13,12 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, TextIO
@@ -24,6 +26,7 @@ from typing import Any, BinaryIO, Mapping, TextIO
 from . import __version__
 from .crypto import (
     ENVELOPE,
+    EVIDENCE,
     LEGACY_SIGNATURE,
     MANIFEST,
     CliError,
@@ -42,6 +45,13 @@ SERVER_NAME = "quorumproof-verify"
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per JSON-RPC message
 MAX_BATCH_ROWS = 10000
 
+READ_ONLY_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "compare_rounding",
@@ -49,6 +59,7 @@ TOOLS: list[dict[str, Any]] = [
             "Compare .NET MidpointRounding.ToEven vs SQL Server ROUND() using exact "
             "decimal arithmetic for one pair or a batch of rows. Zero network calls."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,6 +69,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["fraction", "percent"],
                     "default": "fraction",
+                    "description": "Whether rate is a fraction ('0.0575') or percent ('5.75').",
                 },
                 "rows": {
                     "type": "array",
@@ -82,6 +94,7 @@ TOOLS: list[dict[str, Any]] = [
             "Verify a local directory's MANIFEST.sha256 digests offline using symlink-safe "
             "POSIX dir_fd + O_NOFOLLOW reads."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -97,11 +110,40 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "verify_evidence_bundle",
+        "description": (
+            "Verify a QuorumProof evidence bundle directory offline (MANIFEST.sha256 digests, "
+            "SHA-256 check chain, integer cent deltas, verdict parity, and optional Ed25519 signature)."
+        ),
+        "annotations": READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bundle_dir": {
+                    "type": "string",
+                    "description": "Path to bundle directory containing MANIFEST.sha256, evidence_bundle.json, and RELEASE-SIGNOFF.md.",
+                },
+                "pubkey_path": {
+                    "type": "string",
+                    "description": "Optional path to a trusted Ed25519 public key PEM file.",
+                },
+                "allow_legacy_sig": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Accept legacy raw 64-byte MANIFEST.sha256.sig when MANIFEST.sig.json is absent.",
+                },
+            },
+            "required": ["bundle_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "reconcile_multiset_rows",
         "description": (
             "Compare two lists of row objects as exact multisets (equivalent to GROUP BY / "
             "EXCEPT ALL), catching swapped duplicate rows that fool count, sum, and SQL EXCEPT."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -295,9 +337,84 @@ def _tool_reconcile_multiset_rows(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
+    from .cli import main as cli_main
+
+    raw_dir = args.get("bundle_dir")
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise CliError("ARGUMENTS_INVALID", "'bundle_dir' must be a non-empty string path")
+    pubkey_raw = args.get("pubkey_path")
+    if pubkey_raw is not None and not isinstance(pubkey_raw, str):
+        raise CliError("ARGUMENTS_INVALID", "'pubkey_path' must be a string path")
+    allow_legacy_sig = bool(args.get("allow_legacy_sig", False))
+
+    bundle_path = Path(raw_dir)
+    argv = ["bundle", str(bundle_path), "--strict", "--json"]
+    if isinstance(pubkey_raw, str) and pubkey_raw.strip():
+        argv.extend(["--pubkey", pubkey_raw.strip()])
+    if allow_legacy_sig:
+        argv.append("--allow-legacy-sig")
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        exit_code = cli_main(argv)
+
+    raw_out = out_buf.getvalue().strip()
+    payload: dict[str, Any] = json.loads(raw_out.splitlines()[-1]) if raw_out else {"exit_code": exit_code}
+
+    manifest_sha256: str | None = None
+    matched_count: int | None = None
+    drift_count: int | None = None
+    chain_head_sha256: str | None = None
+    try:
+        root_fd = open_dir_nofollow(bundle_path, error_code="UNSAFE_BUNDLE_ROOT")
+        try:
+            try:
+                manifest_sha256 = sha256_bytes(required_file(root_fd, MANIFEST, 4 * 1024 * 1024))
+            except (CliError, OSError):
+                manifest_sha256 = None
+            if exit_code == 0:
+                try:
+                    ev_bytes = required_file(root_fd, EVIDENCE, 64 * 1024 * 1024)
+                    evidence = json.loads(ev_bytes.decode("utf-8"))
+                    if isinstance(evidence, dict):
+                        summary = evidence.get("summary", {})
+                        if isinstance(summary, dict):
+                            matched_count = int(summary.get("passed", 0))
+                            total_checks = int(summary.get("total_checks", matched_count))
+                            drift_count = int(summary.get("failed", total_checks - matched_count))
+                        raw_head = evidence.get("chain_head_sha256")
+                        if isinstance(raw_head, str):
+                            chain_head_sha256 = raw_head
+                except (CliError, OSError, ValueError):
+                    pass
+        finally:
+            os.close(root_fd)
+    except (CliError, OSError):
+        pass
+
+    result: dict[str, Any] = {
+        **payload,
+        "verified": exit_code == 0,
+        "exit_code": exit_code,
+        "bundle_dir": str(bundle_path),
+        "manifest_sha256": manifest_sha256,
+        "llm_calls_in_verdict_path": 0,
+    }
+    if matched_count is not None:
+        result["matched_count"] = matched_count
+    if drift_count is not None:
+        result["drift_count"] = drift_count
+    if chain_head_sha256 is not None:
+        result["chain_head_sha256"] = chain_head_sha256
+    return result
+
+
 TOOL_HANDLERS = {
     "compare_rounding": _tool_compare_rounding,
     "verify_manifest_directory": _tool_verify_manifest_directory,
+    "verify_evidence_bundle": _tool_verify_evidence_bundle,
     "reconcile_multiset_rows": _tool_reconcile_multiset_rows,
 }
 
