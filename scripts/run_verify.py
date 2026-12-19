@@ -83,6 +83,10 @@ def _format_delta_cents(cents: int) -> str:
     return f"{sign}${whole:,}.{frac:02d}"
 
 
+def _md_cell(raw: Any) -> str:
+    return str(raw).replace("\\", "\\\\").replace("|", "\\|").replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+
 def _write_step_summary(
     *,
     bundle_dir: Path,
@@ -106,10 +110,10 @@ def _write_step_summary(
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Verdict | `{verdict}` |",
-        f"| Bundle Directory | `{bundle_dir}` |",
-        f"| Manifest SHA-256 | `{bundle_sha256 or 'unavailable'}` |",
-        f"| Chain Head SHA-256 | `{chain_head_sha256 or 'unavailable'}` |",
+        f"| Verdict | `{_md_cell(verdict)}` |",
+        f"| Bundle Directory | `{_md_cell(bundle_dir)}` |",
+        f"| Manifest SHA-256 | `{_md_cell(bundle_sha256 or 'unavailable')}` |",
+        f"| Chain Head SHA-256 | `{_md_cell(chain_head_sha256 or 'unavailable')}` |",
         f"| Ed25519 Signature | `{'verified' if signature_verified else 'not_verified'}` |",
         f"| Matched Checks | `{matched_count}` |",
         f"| Drift Checks | `{drift_count}` |",
@@ -124,8 +128,8 @@ def _write_step_summary(
                 "",
                 "### Failure Details (Fail-Closed)",
                 "",
-                f"- Error Code: `{error_code}`",
-                f"- Message: {error_message}",
+                f"- Error Code: `{_md_cell(error_code)}`",
+                f"- Message: {_md_cell(error_message)}",
             ]
         )
 
@@ -143,8 +147,8 @@ def _write_step_summary(
             status = "PASS" if item.get("passed") else "HOLD"
             lines.append(
                 "| `{check_id}` | `{rec}` | {exp} | {act} | {delta} | `{status}` |".format(
-                    check_id=item.get("check_id", ""),
-                    rec=item.get("invoice_or_order", ""),
+                    check_id=_md_cell(item.get("check_id", "")),
+                    rec=_md_cell(item.get("invoice_or_order", "")),
                     exp=_format_cents(int(item.get("expected_cents", 0))),
                     act=_format_cents(int(item.get("actual_cents", 0))),
                     delta=_format_delta_cents(int(item.get("delta_cents", 0))),
@@ -179,7 +183,14 @@ def run_verification(
     raw_stdout = stdout_buf.getvalue().strip()
     parsed: dict[str, Any] = {}
     if raw_stdout:
-        parsed = json.loads(raw_stdout.splitlines()[-1])
+        try:
+            decoded = json.loads(raw_stdout.splitlines()[-1])
+            if isinstance(decoded, dict):
+                parsed = decoded
+        except ValueError:
+            parsed = {"error": "VERIFIER_OUTPUT_INVALID", "message": "Verifier emitted non-JSON output"}
+            if cli_exit == 0:
+                cli_exit = 3
 
     bundle_sha256, evidence = _safe_read_bundle_metadata(bundle_dir)
     chain_head_sha256 = ""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -9,8 +10,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from quorumproof_verify.cli import main as cli_main
 from quorumproof_verify.mcp_server import handle_message, serve_stdio
+
+HAS_CRYPTOGRAPHY = importlib.util.find_spec("cryptography") is not None
 
 
 def test_initialize_ping_and_tools_list() -> None:
@@ -143,7 +148,64 @@ def test_tool_verify_manifest_directory_pass_and_tamper(tmp_path: Path) -> None:
     assert len(bad_res["result"]["structuredContent"]["mismatches"]) == 1
 
 
+def test_tool_verify_evidence_bundle_unsigned_and_tamper() -> None:
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "action"
+
+    unsigned_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 38,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(fixtures / "pass_bundle")},
+        },
+    })
+    assert unsigned_res is not None and unsigned_res["result"]["isError"] is False
+    usc = unsigned_res["result"]["structuredContent"]
+    assert usc["verified"] is True
+    assert usc["verdict"] == "INTEGRITY_OK_UNSIGNED"
+    assert usc["signature_verified"] is False
+    assert usc["matched_count"] == 8
+    assert usc["drift_count"] == 0
+    assert usc["llm_calls_in_verdict_path"] == 0
+
+    tamper_res = handle_message({
+        "jsonrpc": "2.0",
+        "id": 39,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(fixtures / "tampered_bundle")},
+        },
+    })
+    assert tamper_res is not None
+    tsc = tamper_res["result"]["structuredContent"]
+    assert tsc["verified"] is False
+    assert tsc["exit_code"] == 3
+    assert tsc["error"] == "DIGEST_MISMATCH"
+
+    if not HAS_CRYPTOGRAPHY:
+        nocrypto_res = handle_message({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_evidence_bundle",
+                "arguments": {
+                    "bundle_dir": str(fixtures / "pass_bundle"),
+                    "pubkey_path": str(fixtures / "demo-pub.pem"),
+                },
+            },
+        })
+        assert nocrypto_res is not None
+        nsc = nocrypto_res["result"]["structuredContent"]
+        assert nsc["verified"] is False
+        assert nsc["exit_code"] == 3
+        assert nsc["error"] == "CRYPTOGRAPHY_REQUIRED"
+
+
 def test_tool_verify_evidence_bundle_pass_hold_and_tamper() -> None:
+    pytest.importorskip("cryptography")
     fixtures = Path(__file__).resolve().parent / "fixtures" / "action"
     pubkey = str(fixtures / "demo-pub.pem")
 

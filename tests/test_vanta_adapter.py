@@ -19,6 +19,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = ROOT / "tests" / "fixtures" / "action"
 ADAPTER_PATH = ROOT / "integrations" / "vanta-private" / "vanta_qpb_adapter.py"
+HAS_CRYPTOGRAPHY = importlib.util.find_spec("cryptography") is not None
 
 _SPEC = importlib.util.spec_from_file_location("vanta_qpb_adapter", ADAPTER_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -34,6 +35,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.hold_bundle = FIXTURES_DIR / "hold_bundle"
         self.tampered_bundle = FIXTURES_DIR / "tampered_bundle"
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_pass_signed_bundle_maps_compliant_sox_and_soc2_controls(self) -> None:
         verified = adapter.verify_bundle_offline(self.pass_bundle, pubkey_path=self.pubkey)
         self.assertEqual(verified.verdict, "PASS_READY_FOR_RELEASE")
@@ -59,6 +61,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertIn("SOX-404-ITGC", props["controlFrameworks"])
         self.assertIn("SOC2-CC8.1", props["controlFrameworks"])
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_hold_signed_bundle_authenticates_non_compliant_discrepancies(self) -> None:
         verified = adapter.verify_bundle_offline(self.hold_bundle, pubkey_path=self.pubkey)
         self.assertEqual(verified.verdict, "HOLD_REGRESSION_DETECTED")
@@ -121,6 +124,58 @@ class TestVantaQpbAdapter(unittest.TestCase):
         payload = adapter.build_vanta_custom_resource_payload(unsigned_summary)
         self.assertFalse(payload["resources"][0]["customProperties"]["releaseApproved"])
 
+    def test_qpb_zip_slip_blocked_and_unsigned_archive_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            qpb_path = Path(tmp) / "release.qpb"
+            with zipfile.ZipFile(qpb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in self.pass_bundle.iterdir():
+                    if item.is_file():
+                        zf.write(item, arcname=item.name)
+
+            verified = adapter.verify_bundle_offline(qpb_path, pubkey_path=None, require_signature=False)
+            self.assertEqual(verified.verdict, "INTEGRITY_OK_UNSIGNED")
+            self.assertFalse(verified.signature_verified)
+
+            bad_qpb = Path(tmp) / "evil.qpb"
+            with zipfile.ZipFile(bad_qpb, "w") as zf:
+                zf.writestr("../escape.txt", "bad")
+            with self.assertRaises(adapter.BundleVerificationError) as ctx:
+                adapter.verify_bundle_offline(bad_qpb, pubkey_path=None, require_signature=False)
+            self.assertEqual(ctx.exception.code, "ARCHIVE_PATH_UNSAFE")
+
+    def test_https_scheme_enforced_for_vanta_urls(self) -> None:
+        with self.assertRaises(adapter.VantaTransportError):
+            adapter.fetch_vanta_access_token(
+                client_id="cid",
+                client_secret="csec",
+                token_url="file:///etc/passwd",
+            )
+        with self.assertRaises(adapter.VantaTransportError):
+            adapter.push_vanta_custom_resources(
+                access_token="tok",
+                custom_resource_id="cr-1",
+                payload={"resources": []},
+                api_base="http://api.vanta.com/v1",
+            )
+
+    def test_missing_cryptography_fails_closed_for_pubkey(self) -> None:
+        import builtins
+        from unittest import mock
+
+        real_import = builtins.__import__
+
+        def _block_crypto(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "cryptography" or name.startswith("cryptography."):
+                raise ImportError("mock missing cryptography")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_crypto):
+            with self.assertRaises(adapter.BundleVerificationError) as ctx:
+                adapter.verify_bundle_offline(self.pass_bundle, pubkey_path=self.pubkey)
+        self.assertEqual(ctx.exception.code, "CRYPTOGRAPHY_REQUIRED")
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_qpb_zip_archive_supported_and_zip_slip_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             qpb_path = Path(tmp) / "release.qpb"
@@ -140,6 +195,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 adapter.verify_bundle_offline(bad_qpb, pubkey_path=self.pubkey)
             self.assertEqual(ctx.exception.code, "ARCHIVE_PATH_UNSAFE")
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_cli_dry_run_emits_vanta_private_integration_envelope(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -162,6 +218,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertEqual(doc["target_endpoint"], "https://api.vanta.com/v1/resources/custom-resources/cr-sox-404-test")
         self.assertTrue(doc["payload"]["resources"][0]["customProperties"]["releaseApproved"])
 
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_mocked_oauth_client_credentials_and_custom_resource_put(self) -> None:
         recorded: list[dict[str, Any]] = []
 

@@ -9,8 +9,11 @@ import shutil
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "action"
+HAS_CRYPTOGRAPHY = importlib.util.find_spec("cryptography") is not None
 
 
 def _load_runner():
@@ -46,7 +49,52 @@ def test_action_yml_structure_and_sha_pinning() -> None:
     assert "${{ inputs." not in text.split("run:")[-1]
 
 
+def test_action_runner_unsigned_and_tamper_without_cryptography(tmp_path: Path, monkeypatch) -> None:
+    runner = _load_runner()
+
+    # 1. Unsigned PASS (always downgraded to INTEGRITY_OK_UNSIGNED, never PASS_READY_FOR_RELEASE)
+    out_pass = tmp_path / "unsigned_pass.out"
+    sum_pass = tmp_path / "unsigned_pass.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_pass))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_pass))
+    rc_unsigned, rep_unsigned = runner.run_verification(FIXTURES / "pass_bundle", pubkey=None, fail_on_hold=True)
+    assert rc_unsigned == 0
+    assert rep_unsigned["verdict"] == "INTEGRITY_OK_UNSIGNED"
+    assert rep_unsigned["signature_verified"] is False
+    assert rep_unsigned["matched_count"] == 8 and rep_unsigned["drift_count"] == 0
+    assert "verdict=INTEGRITY_OK_UNSIGNED\n" in out_pass.read_text(encoding="utf-8")
+    assert "PCAOB AS 2201" in sum_pass.read_text(encoding="utf-8")
+
+    # 2. Tampered bundle without pubkey (manifest digest mismatch -> exit 3)
+    rc_tamper, rep_tamper = runner.run_verification(FIXTURES / "tampered_bundle", pubkey=None, fail_on_hold=False)
+    assert rc_tamper == 3
+    assert rep_tamper["verdict"] == "TAMPER_OR_INVALID"
+    assert rep_tamper["error"] == "DIGEST_MISMATCH"
+
+    # 3. Rewritten manifest tamper without pubkey (hash chain mismatch -> exit 3)
+    rewritten = tmp_path / "rewritten_unsigned"
+    shutil.copytree(FIXTURES / "tampered_bundle", rewritten)
+    lines = []
+    for fname in ("evidence_bundle.json", "RELEASE-SIGNOFF.md"):
+        digest = hashlib.sha256((rewritten / fname).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {fname}")
+    (rewritten / "MANIFEST.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rc_chain, rep_chain = runner.run_verification(rewritten, pubkey=None, fail_on_hold=False)
+    assert rc_chain == 3
+    assert rep_chain["error"] == "CHECK_HASH_MISMATCH"
+
+    # 4. When optional cryptography extra is absent, passing --pubkey fails closed with exit 3
+    if not HAS_CRYPTOGRAPHY:
+        rc_nocrypto, rep_nocrypto = runner.run_verification(
+            FIXTURES / "pass_bundle", pubkey=FIXTURES / "demo-pub.pem", fail_on_hold=True
+        )
+        assert rc_nocrypto == 3
+        assert rep_nocrypto["verdict"] == "TAMPER_OR_INVALID"
+        assert rep_nocrypto["error"] == "CRYPTOGRAPHY_REQUIRED"
+
+
 def test_action_runner_pass_hold_tamper_and_unsigned(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("cryptography")
     runner = _load_runner()
     pubkey = FIXTURES / "demo-pub.pem"
 

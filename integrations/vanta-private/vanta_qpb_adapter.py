@@ -100,19 +100,26 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
                 continue
             if name.startswith("/") or "\\" in name or any(part in ("", ".", "..") for part in name.split("/")):
                 raise BundleVerificationError("ARCHIVE_PATH_UNSAFE", f"Unsafe member path {name!r}")
-            # Reject symlinks stored in zip external_attr (POSIX S_IFLNK = 0o120000)
+            # Reject symlinks and non-regular file modes stored in zip external_attr
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
                 raise BundleVerificationError("ARCHIVE_SYMLINK_DISALLOWED", f"Symlink member disallowed: {name!r}")
-            total_uncompressed += info.file_size
-            if total_uncompressed > MAX_QPB_ARCHIVE_BYTES:
+            if mode not in (0, 0o100000):
+                raise BundleVerificationError("ARCHIVE_UNSAFE_FILE_TYPE", f"Non-regular archive member disallowed: {name!r}")
+            if info.file_size > MAX_QPB_ARCHIVE_BYTES or total_uncompressed + info.file_size > MAX_QPB_ARCHIVE_BYTES:
                 raise BundleVerificationError("ARCHIVE_UNCOMPRESSED_TOO_LARGE", "Uncompressed archive exceeds limit")
             target = (dest_dir / name).resolve()
             if dest_dir.resolve() not in target.parents:
                 raise BundleVerificationError("ARCHIVE_PATH_ESCAPE", f"Member escapes root: {name!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, target.open("wb") as dst:
-                dst.write(src.read())
+                while chunk := src.read(65536):
+                    total_uncompressed += len(chunk)
+                    if total_uncompressed > MAX_QPB_ARCHIVE_BYTES:
+                        raise BundleVerificationError(
+                            "ARCHIVE_UNCOMPRESSED_TOO_LARGE", "Uncompressed archive exceeds limit"
+                        )
+                    dst.write(chunk)
 
     if (dest_dir / "MANIFEST.sha256").is_file():
         return dest_dir
@@ -292,6 +299,13 @@ def _default_urlopen_transport(req: urllib.request.Request, timeout: float) -> t
         raise VantaTransportError(f"Network error contacting {req.full_url}: {exc.reason}") from exc
 
 
+def _require_https_url(url: str, label: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise VantaTransportError(f"{label} must be an https:// URL with a host")
+    return url
+
+
 def fetch_vanta_access_token(
     *,
     client_id: str,
@@ -304,6 +318,7 @@ def fetch_vanta_access_token(
     """Exchange Vanta Private Integration client_credentials for a Bearer access token."""
     if not client_id or not client_secret:
         raise VantaTransportError("VANTA_CLIENT_ID and VANTA_CLIENT_SECRET are required for live OAuth exchange.")
+    _require_https_url(token_url, "token_url")
     form_body = urllib.parse.urlencode(
         {
             "grant_type": "client_credentials",
@@ -343,6 +358,7 @@ def push_vanta_custom_resources(
     """Sync verified QuorumProof Custom Resources to Vanta Private Integration API."""
     if not custom_resource_id.strip():
         raise VantaTransportError("VANTA_CUSTOM_RESOURCE_ID is required.")
+    _require_https_url(api_base, "api_base")
     encoded_id = urllib.parse.quote(custom_resource_id.strip(), safe="")
     url = f"{api_base.rstrip('/')}/resources/custom-resources/{encoded_id}"
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")

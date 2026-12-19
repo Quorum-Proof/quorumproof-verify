@@ -7,7 +7,10 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
    more exact decimal amount/rate pairs.
 2. verify_manifest_directory: Verify MANIFEST.sha256 digests in a local folder offline
    using POSIX dir_fd + O_NOFOLLOW reads (never follows symlinks).
-3. reconcile_multiset_rows: Detect swapped duplicate rows between two datasets using
+3. verify_evidence_bundle: Verify a QuorumProof evidence bundle directory offline
+   (MANIFEST.sha256 digests, SHA-256 check chain, integer cent deltas, verdict parity,
+   and optional Ed25519 signature).
+4. reconcile_multiset_rows: Detect swapped duplicate rows between two datasets using
    exact multiset counts (catching discrepancies that pass row-count, sum, and SQL EXCEPT).
 """
 
