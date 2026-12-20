@@ -21,9 +21,10 @@ Vanta's developer platform restricts Custom Resources and Custom Tests to **Priv
 PYTHONPATH=src python3 integrations/vanta-private/vanta_qpb_adapter.py \
   --bundle tests/fixtures/action/pass_bundle \
   --pubkey tests/fixtures/action/demo-pub.pem \
-  --release-ref rel-2026-12-19 \
   --dry-run
 ```
+
+By default, `releaseRef` and `environment` are derived directly from the verified bundle's authenticated evidence anchors (`source_snapshot_sha256` / `execution_mode`). To bind an external change ticket, Git commit SHA, or deployment environment name, supply a trusted `--release-map <release-map.json>` pinning the bundle's `manifest_sha256` or `chain_head_sha256` alongside `--release-ref` and `--environment`.
 
 ### 2. Live Sync via Vanta Private Integration
 
@@ -37,7 +38,9 @@ export VANTA_CUSTOM_RESOURCE_ID="..."
 python3 integrations/vanta-private/vanta_qpb_adapter.py \
   --bundle ./release-evidence \
   --pubkey ./trusted-ed25519.pem \
+  --release-map ./trusted-release-map.json \
   --release-ref "${GITHUB_SHA}" \
+  --environment production-release-gate \
   --live
 ```
 

@@ -132,14 +132,17 @@ docker run -i --rm --network=none --read-only --cap-drop=ALL \
 Verify signed evidence bundles offline in any CI pipeline and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`:
 
 ```yaml
-- uses: Quorum-Proof/quorumproof-verify@v1
+# Pin to the reviewed 40-character immutable release commit SHA alongside its version label:
+- uses: Quorum-Proof/quorumproof-verify@b72209bbf934eb25308000aa7ee25ca2d9f0ba11 # v1
   with:
     bundle-dir: ./release-evidence
     pubkey: ./keys/release-signer-ed25519.pem
     fail-on-hold: 'true'
 ```
 
-Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, and `exit_code`. When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle blocks the release step with exit code `2`; any tamper or invalid signature fails closed with exit code `3`.
+Pin `uses:` to a reviewed 40-character release commit SHA (with the release version such as `# v1` as a comment) rather than a mutable tag alone.
+
+Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, `action_exit_code`, `verifier_exit_code`, and `exit_code`. When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle reports `verifier_exit_code=0` and blocks the release step with `action_exit_code=2` (`exit_code=2`); any tamper or invalid signature fails closed with exit code `3`.
 
 ## 6. Vanta Private Integration `.qpb` Evidence Adapter
 

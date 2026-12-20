@@ -53,8 +53,14 @@ outputs:
   signature_verified:
     description: 'Boolean string (true or false) indicating whether Ed25519 signature verification succeeded.'
     value: ${{ steps.verify.outputs.signature_verified }}
+  action_exit_code:
+    description: 'Final exit code returned by the action (0 pass/allowed hold, 2 blocked hold, 3 tamper or invalid input).'
+    value: ${{ steps.verify.outputs.action_exit_code }}
+  verifier_exit_code:
+    description: 'Exit code returned by the underlying offline bundle verifier before applying fail-on-hold.'
+    value: ${{ steps.verify.outputs.verifier_exit_code }}
   exit_code:
-    description: 'Exit code returned by quorumproof-verify.'
+    description: 'Final action exit code (matches action_exit_code).'
     value: ${{ steps.verify.outputs.exit_code }}
 
 runs:
@@ -66,7 +72,8 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
 
-    - name: Install quorumproof-verify
+    - name: Install quorumproof-verify in isolated virtual environment
+      id: install
       if: inputs.skip-install != 'true'
       shell: bash
       env:
@@ -74,7 +81,12 @@ runs:
       run: |
         set -euo pipefail
         PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}[cryptography]}"
-        python3 -m pip install --disable-pip-version-check --no-input --quiet "${PKG_SPEC}"
+        TRUSTED_ROOT="${RUNNER_TEMP:-/tmp}"
+        VENV_DIR="$(mktemp -d "${TRUSTED_ROOT}/qp-verify-venv.XXXXXX")"
+        cd "${TRUSTED_ROOT}"
+        python3 -I -m venv "${VENV_DIR}"
+        "${VENV_DIR}/bin/python" -I -m pip install --disable-pip-version-check --no-input --quiet "${PKG_SPEC}"
+        printf 'python_bin=%s/bin/python\n' "${VENV_DIR}" >> "${GITHUB_OUTPUT}"
 
     - name: Run strict offline verification
       id: verify
@@ -84,6 +96,18 @@ runs:
         QP_PUBKEY: ${{ inputs.pubkey }}
         QP_ALLOW_LEGACY_SIG: ${{ inputs.allow-legacy-sig }}
         QP_FAIL_ON_HOLD: ${{ inputs.fail-on-hold }}
+        QP_PYTHON_BIN: ${{ steps.install.outputs.python_bin }}
       run: |
         set -euo pipefail
-        python3 "${GITHUB_ACTION_PATH}/scripts/run_verify.py"
+        PYTHON_BIN="${QP_PYTHON_BIN:-python3}"
+        BUNDLE_ARG="${QP_BUNDLE_DIR}"
+        if [[ -n "${QP_BUNDLE_DIR// }" ]]; then
+          BUNDLE_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${QP_BUNDLE_DIR}")"
+        fi
+        PUBKEY_ARG="${QP_PUBKEY}"
+        if [[ -n "${QP_PUBKEY// }" ]]; then
+          PUBKEY_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${QP_PUBKEY}")"
+        fi
+        cd "${RUNNER_TEMP:-/tmp}"
+        QP_BUNDLE_DIR="${BUNDLE_ARG}" QP_PUBKEY="${PUBKEY_ARG}" \
+          "${PYTHON_BIN}" -I "${GITHUB_ACTION_PATH}/scripts/run_verify.py"

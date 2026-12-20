@@ -8,6 +8,7 @@ import json
 import stat
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -55,12 +56,52 @@ class ArgumentParser(argparse.ArgumentParser):
         raise CliError("ARGUMENTS_INVALID", message)
 
 
-def _verify_chain(
+@dataclass(frozen=True)
+class VerifiedBundleSnapshot:
+    """Immutable single-pass verification result bound to the exact verified bytes."""
+
+    files_verified: int
+    manifest_sha256: str
+    chain_head_sha256: str
+    total_checks: int
+    matched_count: int
+    drift_count: int
+    signature_verified: bool
+    suites_verified: tuple[str, ...]
+    release_authorized: bool
+    verdict: str
+    bundle_verdict: str
+    llm_calls_in_verdict_path: int | None
+    manifest_bytes: bytes
+    evidence_bytes: bytes
+    evidence: dict[str, Any]
+    message: str
+
+    def to_cli_result(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "files_verified": self.files_verified,
+            "manifest_sha256": self.manifest_sha256,
+            "chain_head_sha256": self.chain_head_sha256,
+            "total_checks": self.total_checks,
+            "matched_count": self.matched_count,
+            "drift_count": self.drift_count,
+            "signature_verified": self.signature_verified,
+            "suites_verified": list(self.suites_verified),
+            "release_authorized": self.release_authorized,
+            "verdict": self.verdict,
+            "bundle_verdict": self.bundle_verdict,
+        }
+        if self.llm_calls_in_verdict_path is not None:
+            result["llm_calls_in_verdict_path"] = self.llm_calls_in_verdict_path
+        return result
+
+
+def _verify_chain_details(
     raw: bytes,
     *,
     manifest_entries: Mapping[str, str] | None = None,
     canonical_verdict: bytes | None = None,
-) -> str:
+) -> tuple[str, dict[str, Any], int, int, str]:
     bundle = json_object(raw, "EVIDENCE_JSON_INVALID", EVIDENCE)
     entries_set = set(manifest_entries or ())
 
@@ -209,19 +250,43 @@ def _verify_chain(
                 "canonical_verdict.json disagrees with evidence_bundle.json",
                 1,
             )
+    failed_count = len(checks) - passed_count
+    return verdict, bundle, passed_count, failed_count, previous
+
+
+def _verify_chain(
+    raw: bytes,
+    *,
+    manifest_entries: Mapping[str, str] | None = None,
+    canonical_verdict: bytes | None = None,
+) -> str:
+    verdict, _, _, _, _ = _verify_chain_details(
+        raw,
+        manifest_entries=manifest_entries,
+        canonical_verdict=canonical_verdict,
+    )
     return verdict
 
 
-def _bundle(args: argparse.Namespace) -> int:
-    if args.allow_legacy_sig and args.pubkey is None:
+def verify_bundle_snapshot(
+    directory: Path,
+    *,
+    pubkey: Path | None = None,
+    slh_dsa_pubkey: Path | None = None,
+    require_slh_dsa: bool = False,
+    release_policy: bool = False,
+    allow_legacy_sig: bool = False,
+) -> VerifiedBundleSnapshot:
+    """Verify a bundle directory in one descriptor-pinned pass and return authenticated metadata."""
+    if allow_legacy_sig and pubkey is None:
         raise CliError("ARGUMENTS_INVALID", "--allow-legacy-sig requires --pubkey")
-    if args.require_slh_dsa and args.slh_dsa_pubkey is None:
+    if require_slh_dsa and slh_dsa_pubkey is None:
         raise CliError(
             "SLH_DSA_PUBKEY_REQUIRED_BY_POLICY",
             "--require-slh-dsa requires --slh-dsa-pubkey",
         )
 
-    root_fd = open_dir_nofollow(args.directory)
+    root_fd = open_dir_nofollow(directory)
     try:
         manifest = required_file(root_fd, MANIFEST, 4 * 1024 * 1024)
         entries = parse_manifest(manifest, required=(EVIDENCE, SIGNOFF))
@@ -255,24 +320,26 @@ def _bundle(args: argparse.Namespace) -> int:
             remaining -= consumed
             if actual != expected:
                 raise CliError("DIGEST_MISMATCH", f"SHA-256 mismatch for {name!r}", 1)
-        verdict = _verify_chain(
-            evidence,
-            manifest_entries=entries,
-            canonical_verdict=canonical_verdict,
+        verdict, parsed_evidence, passed_count, failed_count, chain_head = (
+            _verify_chain_details(
+                evidence,
+                manifest_entries=entries,
+                canonical_verdict=canonical_verdict,
+            )
         )
         suites_verified: list[str] = []
-        if args.pubkey is not None:
+        if pubkey is not None:
             suites_verified.append(
-                verify_signature(root_fd, manifest, args.pubkey, args.allow_legacy_sig)
+                verify_signature(root_fd, manifest, pubkey, allow_legacy_sig)
             )
-        if args.slh_dsa_pubkey is not None:
+        if slh_dsa_pubkey is not None:
             suites_verified.append(
-                verify_slh_dsa_signature(root_fd, manifest, args.slh_dsa_pubkey)
+                verify_slh_dsa_signature(root_fd, manifest, slh_dsa_pubkey)
             )
     finally:
         os.close(root_fd)
 
-    if args.release_policy:
+    if release_policy:
         raise CliError(
             "RELEASE_POLICY_UNSATISFIED",
             "Release policy requires classical + Category-5 SLH-DSA + signed tripwire anchor; "
@@ -288,14 +355,6 @@ def _bundle(args: argparse.Namespace) -> int:
         if signed or verdict != "PASS_READY_FOR_RELEASE"
         else "INTEGRITY_OK_UNSIGNED"
     )
-    result = {
-        "files_verified": len(entries),
-        "signature_verified": signed,
-        "suites_verified": suites_verified,
-        "release_authorized": False,
-        "verdict": effective_verdict,
-        "bundle_verdict": verdict,
-    }
     if not signed:
         signature = "unsigned SHA-256 integrity only"
     elif suites_verified == ["ed25519"] or suites_verified == ["ed25519-legacy"]:
@@ -305,7 +364,38 @@ def _bundle(args: argparse.Namespace) -> int:
     message = (
         f"Verified {len(entries)} files ({signature}). Verdict {effective_verdict}."
     )
-    return _report(args, result, 0, message)
+    llm_calls_raw = parsed_evidence.get("llm_calls_in_verdict_path")
+    llm_calls = llm_calls_raw if type(llm_calls_raw) is int else None
+    return VerifiedBundleSnapshot(
+        files_verified=len(entries),
+        manifest_sha256=sha256_bytes(manifest),
+        chain_head_sha256=chain_head,
+        total_checks=passed_count + failed_count,
+        matched_count=passed_count,
+        drift_count=failed_count,
+        signature_verified=signed,
+        suites_verified=tuple(suites_verified),
+        release_authorized=False,
+        verdict=effective_verdict,
+        bundle_verdict=verdict,
+        llm_calls_in_verdict_path=llm_calls,
+        manifest_bytes=manifest,
+        evidence_bytes=evidence,
+        evidence=parsed_evidence,
+        message=message,
+    )
+
+
+def _bundle(args: argparse.Namespace) -> int:
+    snapshot = verify_bundle_snapshot(
+        args.directory,
+        pubkey=args.pubkey,
+        slh_dsa_pubkey=args.slh_dsa_pubkey,
+        require_slh_dsa=args.require_slh_dsa,
+        release_policy=args.release_policy,
+        allow_legacy_sig=args.allow_legacy_sig,
+    )
+    return _report(args, snapshot.to_cli_result(), 0, snapshot.message)
 
 
 def _relpath_inside(root: Path, target: Path) -> str | None:

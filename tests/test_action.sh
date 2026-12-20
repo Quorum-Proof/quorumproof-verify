@@ -11,16 +11,16 @@ export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-echo "=== 0. Validate action.yml structure and SHA pinning ==="
-"${PYTHON_BIN}" - "${REPO_ROOT}/action.yml" <<'PY'
-import pathlib, re, sys
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-for token in ("name:", "author:", "description:", "branding:", "inputs:", "outputs:", "runs:", "using: 'composite'", "bundle_sha256:", "matched_count:", "drift_count:", "verdict:"):
-    assert token in text, f"Missing required action.yml key: {token}"
-for uses_ref in re.findall(r"uses:\s*(\S+)", text):
-    assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", uses_ref), f"Action not SHA-pinned: {uses_ref}"
-assert "${{ inputs." not in text.split("run:")[-1], "Unsafe direct inputs interpolation in shell block"
-print("action.yml structure and SHA-pin check: PASS")
+echo "=== 0. Validate action.yml structure, SHA pinning, and EVERY run step ==="
+"${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("validate_mcp_manifests", root / "scripts" / "validate_mcp_manifests.py")
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+mod.validate_action_yml(root / "action.yml")
+print("action.yml structure, SHA-pin, and all-run-steps check: PASS")
 PY
 
 echo "=== 1. Test PASS signed bundle (expect exit 0, PASS_READY_FOR_RELEASE, signature_verified=true) ==="
@@ -39,6 +39,8 @@ grep -qx 'verdict=PASS_READY_FOR_RELEASE' "${OUT_PASS}"
 grep -qx 'signature_verified=true' "${OUT_PASS}"
 grep -qx 'matched_count=8' "${OUT_PASS}"
 grep -qx 'drift_count=0' "${OUT_PASS}"
+grep -qx 'action_exit_code=0' "${OUT_PASS}"
+grep -qx 'verifier_exit_code=0' "${OUT_PASS}"
 grep -qx 'exit_code=0' "${OUT_PASS}"
 grep -Eq '^bundle_sha256=[0-9a-f]{64}$' "${OUT_PASS}"
 grep -q 'PASS_READY_FOR_RELEASE' "${SUM_PASS}"
@@ -61,13 +63,17 @@ grep -qx 'verdict=HOLD_REGRESSION_DETECTED' "${OUT_HOLD}"
 grep -qx 'signature_verified=true' "${OUT_HOLD}"
 grep -qx 'matched_count=5' "${OUT_HOLD}"
 grep -qx 'drift_count=3' "${OUT_HOLD}"
+grep -qx 'action_exit_code=0' "${OUT_HOLD}"
+grep -qx 'verifier_exit_code=0' "${OUT_HOLD}"
 grep -qx 'exit_code=0' "${OUT_HOLD}"
 grep -q 'SO-5103' "${SUM_HOLD}"
 echo "HOLD authenticated (fail-on-hold=false): OK"
 
-echo "=== 2b. Test HOLD signed bundle with fail-on-hold=true (expect exit 2 block) ==="
+echo "=== 2b. Test HOLD signed bundle with fail-on-hold=true (expect exit 2 block and consistent outputs) ==="
+OUT_HOLD_BLOCK="${TMP_DIR}/hold_block.out"
+: > "${OUT_HOLD_BLOCK}"
 set +e
-GITHUB_OUTPUT="${TMP_DIR}/hold_block.out" GITHUB_STEP_SUMMARY="${TMP_DIR}/hold_block.md" \
+GITHUB_OUTPUT="${OUT_HOLD_BLOCK}" GITHUB_STEP_SUMMARY="${TMP_DIR}/hold_block.md" \
   QP_BUNDLE_DIR="${FIXTURES_DIR}/hold_bundle" \
   QP_PUBKEY="${FIXTURES_DIR}/demo-pub.pem" \
   QP_FAIL_ON_HOLD="true" \
@@ -78,7 +84,24 @@ if [[ "${HOLD_RC}" -ne 2 ]]; then
   echo "Expected exit 2 for HOLD with fail-on-hold=true, got ${HOLD_RC}" >&2
   exit 1
 fi
+grep -qx 'action_exit_code=2' "${OUT_HOLD_BLOCK}"
+grep -qx 'verifier_exit_code=0' "${OUT_HOLD_BLOCK}"
+grep -qx 'exit_code=2' "${OUT_HOLD_BLOCK}"
 echo "HOLD release gate block (fail-on-hold=true, exit 2): OK"
+
+echo "=== 2c. Test invalid boolean QP_FAIL_ON_HOLD fails closed with exit 3 ==="
+set +e
+QP_BUNDLE_DIR="${FIXTURES_DIR}/hold_bundle" \
+  QP_PUBKEY="${FIXTURES_DIR}/demo-pub.pem" \
+  QP_FAIL_ON_HOLD="treu" \
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py" >/dev/null
+BAD_BOOL_RC=$?
+set -e
+if [[ "${BAD_BOOL_RC}" -ne 3 ]]; then
+  echo "Expected exit 3 for invalid QP_FAIL_ON_HOLD, got ${BAD_BOOL_RC}" >&2
+  exit 1
+fi
+echo "Invalid boolean QP_FAIL_ON_HOLD fail-closed (exit 3): OK"
 
 echo "=== 3a. Test TAMPERED bundle (manifest mismatch, expect fail-closed exit 3) ==="
 OUT_TAMPER="${TMP_DIR}/tamper.out"
@@ -100,6 +123,8 @@ if [[ "${TAMPER_RC}" -ne 3 ]]; then
 fi
 grep -qx 'verdict=TAMPER_OR_INVALID' "${OUT_TAMPER}"
 grep -qx 'signature_verified=false' "${OUT_TAMPER}"
+grep -qx 'action_exit_code=3' "${OUT_TAMPER}"
+grep -qx 'verifier_exit_code=3' "${OUT_TAMPER}"
 grep -qx 'exit_code=3' "${OUT_TAMPER}"
 grep -q 'DIGEST_MISMATCH' "${SUM_TAMPER}"
 echo "TAMPERED bundle fail-closed (DIGEST_MISMATCH, exit 3): OK"

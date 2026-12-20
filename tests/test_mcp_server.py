@@ -392,3 +392,130 @@ def test_security_and_robustness_edge_cases(tmp_path: Path) -> None:
     assert resp_lines[0]["error"]["code"] in (-32700, -32600)
     assert resp_lines[1]["error"]["code"] == -32600
     assert resp_lines[2] == {"jsonrpc": "2.0", "id": 11, "result": {}}
+
+
+def test_verify_evidence_bundle_argument_validation_and_toctou_immunity(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    import shutil
+    import quorumproof_verify.cli as qp_cli
+    from quorumproof_verify.crypto import CliError
+    from quorumproof_verify.mcp_server import _parse_verifier_json_document
+
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "action"
+
+    # Regression test (Finding 23): explicitly supplied blank/whitespace/null/non-str pubkey_path rejected
+    for bad_pubkey in ("", "   ", None, 123):
+        res = handle_message({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_evidence_bundle",
+                "arguments": {
+                    "bundle_dir": str(fixtures / "pass_bundle"),
+                    "pubkey_path": bad_pubkey,
+                },
+            },
+        })
+        assert res is not None and res["result"]["isError"] is True
+        assert res["result"]["structuredContent"]["error"] == "ARGUMENTS_INVALID"
+
+    # Regression test (Finding 24): non-boolean allow_legacy_sig and fail_on_extra rejected
+    for bad_bool in ("false", "true", 1, 0, None):
+        res_legacy = handle_message({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_evidence_bundle",
+                "arguments": {
+                    "bundle_dir": str(fixtures / "pass_bundle"),
+                    "allow_legacy_sig": bad_bool,
+                },
+            },
+        })
+        assert res_legacy is not None and res_legacy["result"]["isError"] is True
+        assert res_legacy["result"]["structuredContent"]["error"] == "ARGUMENTS_INVALID"
+
+        res_extra = handle_message({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_manifest_directory",
+                "arguments": {
+                    "directory": str(fixtures / "pass_bundle"),
+                    "fail_on_extra": bad_bool,
+                },
+            },
+        })
+        assert res_extra is not None and res_extra["result"]["isError"] is True
+        assert res_extra["result"]["structuredContent"]["error"] == "ARGUMENTS_INVALID"
+
+    # Regression test (Finding 25): complete JSON parser handles multiline + U+2028/U+2029 and rejects empty/malformed
+    valid_hex = "a" * 64
+    pretty_json = json.dumps(
+        {
+            "verdict": "PASS_READY_FOR_RELEASE",
+            "bundle_verdict": "PASS_READY_FOR_RELEASE",
+            "signature_verified": True,
+            "manifest_sha256": valid_hex,
+            "chain_head_sha256": valid_hex,
+            "matched_count": 2,
+            "drift_count": 0,
+            "files_verified": 2,
+            "note": "line1\u2028line2\u2029end",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+    parsed = _parse_verifier_json_document(pretty_json)
+    assert parsed["verdict"] == "PASS_READY_FOR_RELEASE"
+    assert parsed["signature_verified"] is True
+
+    for bad_doc in (
+        "",
+        "   ",
+        "[]",
+        "{}",
+        json.dumps({"verdict": "PASS_READY_FOR_RELEASE", "signature_verified": "false"}),
+    ):
+        with pytest.raises(CliError) as exc_info:
+            _parse_verifier_json_document(bad_doc)
+        assert exc_info.value.code == "VERIFIER_OUTPUT_INVALID"
+
+    # Regression test (Finding 22): mutating files between verification and MCP reporting
+    # NEVER mixes verified status with post-verification unverified bytes.
+    bundle_copy = tmp_path / "mcp_toctou"
+    shutil.copytree(fixtures / "pass_bundle", bundle_copy)
+    orig_manifest_sha = hashlib.sha256((bundle_copy / "MANIFEST.sha256").read_bytes()).hexdigest()
+    orig_head = json.loads((bundle_copy / "evidence_bundle.json").read_text(encoding="utf-8"))["chain_head_sha256"]
+
+    real_verify = qp_cli.verify_bundle_snapshot
+
+    def _verify_then_corrupt(directory: Path, **kwargs):
+        snap = real_verify(directory, **kwargs)
+        (directory / "MANIFEST.sha256").write_text("0" * 64 + "  swapped.txt\n", encoding="utf-8")
+        (directory / "evidence_bundle.json").write_text(
+            json.dumps({"chain_head_sha256": "f" * 64, "summary": {"total_checks": 1, "passed": 0, "failed": 1}}),
+            encoding="utf-8",
+        )
+        return snap
+
+    monkeypatch.setattr(qp_cli, "verify_bundle_snapshot", _verify_then_corrupt)
+    res_toctou = handle_message({
+        "jsonrpc": "2.0",
+        "id": 53,
+        "method": "tools/call",
+        "params": {
+            "name": "verify_evidence_bundle",
+            "arguments": {"bundle_dir": str(bundle_copy)},
+        },
+    })
+    assert res_toctou is not None and res_toctou["result"]["isError"] is False
+    sc = res_toctou["result"]["structuredContent"]
+    assert sc["verified"] is True
+    assert sc["manifest_sha256"] == orig_manifest_sha
+    assert sc["chain_head_sha256"] == orig_head
+    assert sc["matched_count"] == 8
+    assert sc["drift_count"] == 0

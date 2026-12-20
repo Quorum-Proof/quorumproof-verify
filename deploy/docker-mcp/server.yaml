@@ -18,18 +18,9 @@ about:
 source:
   project: https://github.com/Quorum-Proof/quorumproof-verify
   branch: main
-  commit: 9cc2224ba6c34415fbe5c4be2c84e1740df6cb95
+  commit: b72209bbf934eb25308000aa7ee25ca2d9f0ba11
   dockerfile: deploy/docker-mcp/Dockerfile
 run:
   disableNetwork: true
-  volumes:
-    - "{{quorumproof-verify.evidence_dir}}:/workspace/evidence:ro"
 config:
-  description: Read-only offline verifier. Requires zero API keys, zero credentials, and zero outbound network access. Mount a local evidence bundle directory read-only into /workspace/evidence.
-  parameters:
-    type: object
-    properties:
-      evidence_dir:
-        type: string
-        description: Optional host directory containing QuorumProof evidence bundles mounted read-only at /workspace/evidence.
-        default: ""
+  description: Read-only offline verifier. Requires zero API keys, zero credentials, and zero outbound network access. Pass an explicit read-only host bind mount (-v /abs/host/evidence:/workspace/evidence:ro) when verifying local evidence bundles or manifests.

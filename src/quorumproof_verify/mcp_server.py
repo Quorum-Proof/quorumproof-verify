@@ -16,12 +16,11 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
 
 from __future__ import annotations
 
-import io
 import json
 import os
+import re
 import sys
 from collections import Counter
-from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, TextIO
@@ -29,7 +28,6 @@ from typing import Any, BinaryIO, Mapping, TextIO
 from . import __version__
 from .crypto import (
     ENVELOPE,
-    EVIDENCE,
     LEGACY_SIGNATURE,
     MANIFEST,
     CliError,
@@ -44,6 +42,13 @@ from .rounding import compare_rounding_values
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
+SUPPORTED_VERDICTS = frozenset(
+    {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED", "INTEGRITY_OK_UNSIGNED"}
+)
+SUPPORTED_BUNDLE_VERDICTS = frozenset(
+    {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED"}
+)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SERVER_NAME = "quorumproof-verify"
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per JSON-RPC message
 MAX_BATCH_ROWS = 10000
@@ -242,7 +247,10 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
     raw_dir = args.get("directory")
     if not isinstance(raw_dir, str) or not raw_dir.strip():
         raise CliError("ARGUMENTS_INVALID", "'directory' must be a non-empty string path")
-    fail_on_extra = bool(args.get("fail_on_extra", False))
+    raw_fail_on_extra = args.get("fail_on_extra", False)
+    if type(raw_fail_on_extra) is not bool:
+        raise CliError("ARGUMENTS_INVALID", "'fail_on_extra' must be a boolean")
+    fail_on_extra = raw_fail_on_extra
     directory = Path(raw_dir)
     root_fd = open_dir_nofollow(directory, error_code="UNSAFE_MANIFEST_ROOT")
     try:
@@ -340,77 +348,111 @@ def _tool_reconcile_multiset_rows(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_verifier_json_document(raw_out: str) -> dict[str, Any]:
+    """Strictly parse a single complete JSON object emitted by the verifier."""
+    if not isinstance(raw_out, str) or not raw_out.strip():
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier emitted empty output")
+    try:
+        parsed = json.loads(raw_out)
+    except ValueError as exc:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier emitted malformed JSON output") from exc
+    if not isinstance(parsed, dict):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier JSON output must be an object")
+    return _validate_verified_payload(parsed)
+
+
+def _validate_verified_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate required fields and strict types on a verified bundle payload."""
+    verdict = payload.get("verdict")
+    bundle_verdict = payload.get("bundle_verdict")
+    sig_verified = payload.get("signature_verified")
+    manifest_sha256 = payload.get("manifest_sha256")
+    chain_head_sha256 = payload.get("chain_head_sha256")
+    matched_count = payload.get("matched_count")
+    drift_count = payload.get("drift_count")
+    files_verified = payload.get("files_verified")
+
+    if not isinstance(verdict, str) or verdict not in SUPPORTED_VERDICTS:
+        raise CliError("VERIFIER_OUTPUT_INVALID", f"Unsupported verifier verdict: {verdict!r}")
+    if not isinstance(bundle_verdict, str) or bundle_verdict not in SUPPORTED_BUNDLE_VERDICTS:
+        raise CliError("VERIFIER_OUTPUT_INVALID", f"Unsupported bundle_verdict: {bundle_verdict!r}")
+    if type(sig_verified) is not bool:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "signature_verified must be a JSON boolean")
+    if not isinstance(manifest_sha256, str) or not SHA256_HEX_RE.fullmatch(manifest_sha256):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "manifest_sha256 must be a 64-char hex digest")
+    if not isinstance(chain_head_sha256, str) or not SHA256_HEX_RE.fullmatch(chain_head_sha256):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "chain_head_sha256 must be a 64-char hex digest")
+    if type(matched_count) is not int or matched_count < 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "matched_count must be a nonnegative integer")
+    if type(drift_count) is not int or drift_count < 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "drift_count must be a nonnegative integer")
+    if type(files_verified) is not int or files_verified <= 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "files_verified must be a positive integer")
+    if verdict == "PASS_READY_FOR_RELEASE" and (not sig_verified or drift_count != 0):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent PASS_READY_FOR_RELEASE payload")
+    if verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent HOLD_REGRESSION_DETECTED payload")
+    if verdict == "INTEGRITY_OK_UNSIGNED" and (sig_verified or drift_count != 0):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent INTEGRITY_OK_UNSIGNED payload")
+    if "llm_calls_in_verdict_path" in payload:
+        llm_calls = payload["llm_calls_in_verdict_path"]
+        if type(llm_calls) is not int or llm_calls < 0:
+            raise CliError("VERIFIER_OUTPUT_INVALID", "llm_calls_in_verdict_path must be a nonnegative integer")
+    return dict(payload)
+
+
 def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
-    from .cli import main as cli_main
+    from .cli import verify_bundle_snapshot
 
     raw_dir = args.get("bundle_dir")
     if not isinstance(raw_dir, str) or not raw_dir.strip():
         raise CliError("ARGUMENTS_INVALID", "'bundle_dir' must be a non-empty string path")
-    pubkey_raw = args.get("pubkey_path")
-    if pubkey_raw is not None and not isinstance(pubkey_raw, str):
-        raise CliError("ARGUMENTS_INVALID", "'pubkey_path' must be a string path")
-    allow_legacy_sig = bool(args.get("allow_legacy_sig", False))
+
+    pubkey_path: Path | None = None
+    if "pubkey_path" in args:
+        pubkey_raw = args["pubkey_path"]
+        if not isinstance(pubkey_raw, str) or not pubkey_raw.strip():
+            raise CliError(
+                "ARGUMENTS_INVALID",
+                "'pubkey_path' must be a non-empty string path when supplied",
+            )
+        pubkey_path = Path(pubkey_raw.strip())
+
+    raw_legacy = args.get("allow_legacy_sig", False)
+    if type(raw_legacy) is not bool:
+        raise CliError("ARGUMENTS_INVALID", "'allow_legacy_sig' must be a boolean")
+    allow_legacy_sig = raw_legacy
 
     bundle_path = Path(raw_dir)
-    argv = ["bundle", str(bundle_path), "--strict", "--json"]
-    if isinstance(pubkey_raw, str) and pubkey_raw.strip():
-        argv.extend(["--pubkey", pubkey_raw.strip()])
-    if allow_legacy_sig:
-        argv.append("--allow-legacy-sig")
-
-    out_buf = io.StringIO()
-    err_buf = io.StringIO()
-    with redirect_stdout(out_buf), redirect_stderr(err_buf):
-        exit_code = cli_main(argv)
-
-    raw_out = out_buf.getvalue().strip()
-    payload: dict[str, Any] = json.loads(raw_out.splitlines()[-1]) if raw_out else {"exit_code": exit_code}
-
-    manifest_sha256: str | None = None
-    matched_count: int | None = None
-    drift_count: int | None = None
-    chain_head_sha256: str | None = None
     try:
-        root_fd = open_dir_nofollow(bundle_path, error_code="UNSAFE_BUNDLE_ROOT")
-        try:
-            try:
-                manifest_sha256 = sha256_bytes(required_file(root_fd, MANIFEST, 4 * 1024 * 1024))
-            except (CliError, OSError):
-                manifest_sha256 = None
-            if exit_code == 0:
-                try:
-                    ev_bytes = required_file(root_fd, EVIDENCE, 64 * 1024 * 1024)
-                    evidence = json.loads(ev_bytes.decode("utf-8"))
-                    if isinstance(evidence, dict):
-                        summary = evidence.get("summary", {})
-                        if isinstance(summary, dict):
-                            matched_count = int(summary.get("passed", 0))
-                            total_checks = int(summary.get("total_checks", matched_count))
-                            drift_count = int(summary.get("failed", total_checks - matched_count))
-                        raw_head = evidence.get("chain_head_sha256")
-                        if isinstance(raw_head, str):
-                            chain_head_sha256 = raw_head
-                except (CliError, OSError, ValueError):
-                    pass
-        finally:
-            os.close(root_fd)
-    except (CliError, OSError):
-        pass
+        snapshot = verify_bundle_snapshot(
+            bundle_path,
+            pubkey=pubkey_path,
+            allow_legacy_sig=allow_legacy_sig,
+        )
+    except CliError as exc:
+        if exc.code == "ARGUMENTS_INVALID":
+            raise
+        return {
+            "command": "bundle",
+            "verified": False,
+            "exit_code": 3,
+            "status": "tamper" if exc.exit_code == 1 else "invalid",
+            "error": exc.code,
+            "message": str(exc),
+            "bundle_dir": str(bundle_path),
+            "manifest_sha256": None,
+        }
 
+    verified_payload = _validate_verified_payload(snapshot.to_cli_result())
     result: dict[str, Any] = {
-        **payload,
-        "verified": exit_code == 0,
-        "exit_code": exit_code,
+        "command": "bundle",
+        "status": "pass",
+        **verified_payload,
+        "verified": True,
+        "exit_code": 0,
         "bundle_dir": str(bundle_path),
-        "manifest_sha256": manifest_sha256,
-        "llm_calls_in_verdict_path": 0,
     }
-    if matched_count is not None:
-        result["matched_count"] = matched_count
-    if drift_count is not None:
-        result["drift_count"] = drift_count
-    if chain_head_sha256 is not None:
-        result["chain_head_sha256"] = chain_head_sha256
     return result
 
 
