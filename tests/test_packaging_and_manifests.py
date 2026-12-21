@@ -85,3 +85,14 @@ def test_skill_doc_cli_commands_work(tmp_path):
         check=False,
     )
     assert r_verify.returncode == 0, r_verify.stdout + r_verify.stderr
+
+
+def test_readme_install_commands_use_the_github_source():
+    """Every documented install command must work as written."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    bare = [
+        line.strip()
+        for line in readme.splitlines()
+        if "pip install" in line and "quorumproof-verify" in line and "github.com/Quorum-Proof/quorumproof-verify" not in line
+    ]
+    assert bare == []

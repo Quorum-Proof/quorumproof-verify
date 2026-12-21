@@ -16,18 +16,14 @@ Core rounding and SHA-256 manifest commands use the Python 3.10+ standard librar
 
 ## Installation
 
+Install from GitHub:
+
 ```bash
 # Core CLI (stdlib-only Python >= 3.10: rounding tie-out + SHA-256 manifest + unsigned bundle verification)
-pip install quorumproof-verify
+pip install "git+https://github.com/Quorum-Proof/quorumproof-verify.git"
 
 # Optional Ed25519 signing and signature verification support
-pip install "quorumproof-verify[cryptography]"
-```
-
-When installing from source before a tagged PyPI release:
-
-```bash
-pip install "git+https://github.com/Quorum-Proof/quorumproof-verify.git"
+pip install "quorumproof-verify[cryptography] @ git+https://github.com/Quorum-Proof/quorumproof-verify.git"
 ```
 
 ## 1. `.NET` vs SQL Server Rounding Batch Tie-Out
