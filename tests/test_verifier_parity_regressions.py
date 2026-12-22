@@ -103,8 +103,8 @@ def _build_signed_bundle(
     evidence_text = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
     if evidence_mutator is not None:
         evidence_text = evidence_mutator(evidence_text)
-    (bundle_dir / "evidence_bundle.json").write_text(evidence_text, encoding="utf-8")
-    (bundle_dir / "RELEASE-SIGNOFF.md").write_text("# Release signoff\n", encoding="utf-8")
+    (bundle_dir / "evidence_bundle.json").write_bytes(evidence_text.encode("utf-8"))
+    (bundle_dir / "RELEASE-SIGNOFF.md").write_bytes(b"# Release signoff\n")
 
     manifest_files = ["evidence_bundle.json", "RELEASE-SIGNOFF.md"]
     if extra_files:
