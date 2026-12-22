@@ -1,0 +1,26 @@
+name: quorumproof-verify
+image: mcp/quorumproof-verify
+type: server
+meta:
+  category: devops
+  tags:
+    - verification
+    - compliance
+    - audit
+    - cryptography
+    - ed25519
+    - sox
+    - rounding
+about:
+  title: QuorumProof Verify
+  description: Offline SHA-256 and Ed25519 evidence bundle verifier, multiset reconciler, and exact decimal rounding comparator with zero network egress and zero LLM calls in verdicts.
+  icon: https://quorumproof.com/favicon.svg
+source:
+  project: https://github.com/Quorum-Proof/quorumproof-verify
+  branch: main
+  commit: b72209bbf934eb25308000aa7ee25ca2d9f0ba11
+  dockerfile: deploy/docker-mcp/Dockerfile
+run:
+  disableNetwork: true
+config:
+  description: Read-only offline verifier. Requires zero API keys, zero credentials, and zero outbound network access. Pass an explicit read-only host bind mount (-v /abs/host/evidence:/workspace/evidence:ro) when verifying local evidence bundles or manifests.

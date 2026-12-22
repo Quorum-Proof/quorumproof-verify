@@ -1,0 +1,121 @@
+{
+  "brand": "QuorumProof",
+  "scenario": "boomi-erp-order-to-invoice-synthetic",
+  "execution_mode": "synthetic_offline_zero_egress",
+  "llm_calls_in_verdict_path": 0,
+  "timestamp_utc": "2026-12-17T19:49:24Z",
+  "source_snapshot_sha256": "050486d7e524e86bcd3e034874229b9377ed4cf804d263a3eaa0a8633c6495d8",
+  "verdict": "PASS_READY_FOR_RELEASE",
+  "summary": {
+    "total_checks": 8,
+    "passed": 8,
+    "failed": 0
+  },
+  "chain_head_sha256": "31415f56ec184a43c51a41a1a48053672eddab1a142d4e86e32fd9b0f3c702db",
+  "checks": [
+    {
+      "check_id": "BMI-01",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5101",
+      "expected_cents": 259700,
+      "actual_cents": 259700,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "entry_hash": "2394bd271205c4d7d70866ae5f154c3bd31fbf9a090a21dbde0e42f3f262484d",
+      "title": "SO-5101 via exec-7f3a-0001 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-02",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5102",
+      "expected_cents": 52999,
+      "actual_cents": 52999,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "2394bd271205c4d7d70866ae5f154c3bd31fbf9a090a21dbde0e42f3f262484d",
+      "entry_hash": "9638cbc23ff7a165eb698a805c1a754fabb27a153130c8146df19eee9beb3797",
+      "title": "SO-5102 via exec-7f3a-0002 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-03",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5103",
+      "expected_cents": 124500,
+      "actual_cents": 124500,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "9638cbc23ff7a165eb698a805c1a754fabb27a153130c8146df19eee9beb3797",
+      "entry_hash": "917c001a28dd059eb616e7828e35d77c4dcef3b19bce7db01eeac4117aef8951",
+      "title": "SO-5103 via exec-7f3a-0003 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-04",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5104",
+      "expected_cents": 87340,
+      "actual_cents": 87340,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "917c001a28dd059eb616e7828e35d77c4dcef3b19bce7db01eeac4117aef8951",
+      "entry_hash": "5cb27ec78e01ecc9719568a117be719ac943b16d9ee491472556571f87e55855",
+      "title": "SO-5104 via exec-7f3a-0004 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-05",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5105",
+      "expected_cents": 321750,
+      "actual_cents": 321750,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "5cb27ec78e01ecc9719568a117be719ac943b16d9ee491472556571f87e55855",
+      "entry_hash": "0b3835ab7b8100a6540b1d08773e8856761f09e6b1092e45adffe2750a17d54e",
+      "title": "SO-5105 via exec-7f3a-0005 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-06",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5106",
+      "expected_cents": 117383,
+      "actual_cents": 117383,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "0b3835ab7b8100a6540b1d08773e8856761f09e6b1092e45adffe2750a17d54e",
+      "entry_hash": "c44c4f7e974015e9b96712d58fdea7d033b626dc8ee46db2cd5ab6f43f129aed",
+      "title": "SO-5106 via exec-7f3a-0006 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-07",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5107",
+      "expected_cents": 15900,
+      "actual_cents": 15900,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "c44c4f7e974015e9b96712d58fdea7d033b626dc8ee46db2cd5ab6f43f129aed",
+      "entry_hash": "dfb678419a43127653526ca8b3baecf909bfd0093c4e909e8e90a9430a7c6e4f",
+      "title": "SO-5107 via exec-7f3a-0007 (COMPLETE)",
+      "detail": "matches source of truth"
+    },
+    {
+      "check_id": "BMI-08",
+      "category": "boomi-order-to-invoice",
+      "invoice_or_order": "SO-5108",
+      "expected_cents": 95625,
+      "actual_cents": 95625,
+      "delta_cents": 0,
+      "passed": true,
+      "prev_hash": "dfb678419a43127653526ca8b3baecf909bfd0093c4e909e8e90a9430a7c6e4f",
+      "entry_hash": "31415f56ec184a43c51a41a1a48053672eddab1a142d4e86e32fd9b0f3c702db",
+      "title": "SO-5108 via exec-7f3a-0008 (COMPLETE)",
+      "detail": "matches source of truth"
+    }
+  ]
+}

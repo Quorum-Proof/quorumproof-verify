@@ -7,7 +7,10 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
    more exact decimal amount/rate pairs.
 2. verify_manifest_directory: Verify MANIFEST.sha256 digests in a local folder offline
    using POSIX dir_fd + O_NOFOLLOW reads (never follows symlinks).
-3. reconcile_multiset_rows: Detect swapped duplicate rows between two datasets using
+3. verify_evidence_bundle: Verify a QuorumProof evidence bundle directory offline
+   (MANIFEST.sha256 digests, SHA-256 check chain, integer cent deltas, verdict parity,
+   and optional Ed25519 signature).
+4. reconcile_multiset_rows: Detect swapped duplicate rows between two datasets using
    exact multiset counts (catching discrepancies that pass row-count, sum, and SQL EXCEPT).
 """
 
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections import Counter
 from decimal import Decimal
@@ -38,9 +42,23 @@ from .rounding import compare_rounding_values
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
+SUPPORTED_VERDICTS = frozenset(
+    {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED", "INTEGRITY_OK_UNSIGNED"}
+)
+SUPPORTED_BUNDLE_VERDICTS = frozenset(
+    {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED"}
+)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SERVER_NAME = "quorumproof-verify"
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per JSON-RPC message
 MAX_BATCH_ROWS = 10000
+
+READ_ONLY_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -49,6 +67,7 @@ TOOLS: list[dict[str, Any]] = [
             "Compare .NET MidpointRounding.ToEven vs SQL Server ROUND() using exact "
             "decimal arithmetic for one pair or a batch of rows. Zero network calls."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -58,6 +77,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["fraction", "percent"],
                     "default": "fraction",
+                    "description": "Whether rate is a fraction ('0.0575') or percent ('5.75').",
                 },
                 "rows": {
                     "type": "array",
@@ -82,6 +102,7 @@ TOOLS: list[dict[str, Any]] = [
             "Verify a local directory's MANIFEST.sha256 digests offline using symlink-safe "
             "POSIX dir_fd + O_NOFOLLOW reads."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -97,11 +118,40 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "verify_evidence_bundle",
+        "description": (
+            "Verify a QuorumProof evidence bundle directory offline (MANIFEST.sha256 digests, "
+            "SHA-256 check chain, integer cent deltas, verdict parity, and optional Ed25519 signature)."
+        ),
+        "annotations": READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bundle_dir": {
+                    "type": "string",
+                    "description": "Path to bundle directory containing MANIFEST.sha256, evidence_bundle.json, and RELEASE-SIGNOFF.md.",
+                },
+                "pubkey_path": {
+                    "type": "string",
+                    "description": "Optional path to a trusted Ed25519 public key PEM file.",
+                },
+                "allow_legacy_sig": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Accept legacy raw 64-byte MANIFEST.sha256.sig when MANIFEST.sig.json is absent.",
+                },
+            },
+            "required": ["bundle_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "reconcile_multiset_rows",
         "description": (
             "Compare two lists of row objects as exact multisets (equivalent to GROUP BY / "
             "EXCEPT ALL), catching swapped duplicate rows that fool count, sum, and SQL EXCEPT."
         ),
+        "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -197,7 +247,10 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
     raw_dir = args.get("directory")
     if not isinstance(raw_dir, str) or not raw_dir.strip():
         raise CliError("ARGUMENTS_INVALID", "'directory' must be a non-empty string path")
-    fail_on_extra = bool(args.get("fail_on_extra", False))
+    raw_fail_on_extra = args.get("fail_on_extra", False)
+    if type(raw_fail_on_extra) is not bool:
+        raise CliError("ARGUMENTS_INVALID", "'fail_on_extra' must be a boolean")
+    fail_on_extra = raw_fail_on_extra
     directory = Path(raw_dir)
     root_fd = open_dir_nofollow(directory, error_code="UNSAFE_MANIFEST_ROOT")
     try:
@@ -295,9 +348,118 @@ def _tool_reconcile_multiset_rows(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_verifier_json_document(raw_out: str) -> dict[str, Any]:
+    """Strictly parse a single complete JSON object emitted by the verifier."""
+    if not isinstance(raw_out, str) or not raw_out.strip():
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier emitted empty output")
+    try:
+        parsed = json.loads(raw_out)
+    except ValueError as exc:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier emitted malformed JSON output") from exc
+    if not isinstance(parsed, dict):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Verifier JSON output must be an object")
+    return _validate_verified_payload(parsed)
+
+
+def _validate_verified_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate required fields and strict types on a verified bundle payload."""
+    verdict = payload.get("verdict")
+    bundle_verdict = payload.get("bundle_verdict")
+    sig_verified = payload.get("signature_verified")
+    manifest_sha256 = payload.get("manifest_sha256")
+    chain_head_sha256 = payload.get("chain_head_sha256")
+    matched_count = payload.get("matched_count")
+    drift_count = payload.get("drift_count")
+    files_verified = payload.get("files_verified")
+
+    if not isinstance(verdict, str) or verdict not in SUPPORTED_VERDICTS:
+        raise CliError("VERIFIER_OUTPUT_INVALID", f"Unsupported verifier verdict: {verdict!r}")
+    if not isinstance(bundle_verdict, str) or bundle_verdict not in SUPPORTED_BUNDLE_VERDICTS:
+        raise CliError("VERIFIER_OUTPUT_INVALID", f"Unsupported bundle_verdict: {bundle_verdict!r}")
+    if type(sig_verified) is not bool:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "signature_verified must be a JSON boolean")
+    if not isinstance(manifest_sha256, str) or not SHA256_HEX_RE.fullmatch(manifest_sha256):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "manifest_sha256 must be a 64-char hex digest")
+    if not isinstance(chain_head_sha256, str) or not SHA256_HEX_RE.fullmatch(chain_head_sha256):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "chain_head_sha256 must be a 64-char hex digest")
+    if type(matched_count) is not int or matched_count < 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "matched_count must be a nonnegative integer")
+    if type(drift_count) is not int or drift_count < 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "drift_count must be a nonnegative integer")
+    if type(files_verified) is not int or files_verified <= 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "files_verified must be a positive integer")
+    if verdict == "PASS_READY_FOR_RELEASE" and (not sig_verified or drift_count != 0):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent PASS_READY_FOR_RELEASE payload")
+    if verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent HOLD_REGRESSION_DETECTED payload")
+    if verdict == "INTEGRITY_OK_UNSIGNED" and (sig_verified or drift_count != 0):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent INTEGRITY_OK_UNSIGNED payload")
+    if "llm_calls_in_verdict_path" in payload:
+        llm_calls = payload["llm_calls_in_verdict_path"]
+        if type(llm_calls) is not int or llm_calls < 0:
+            raise CliError("VERIFIER_OUTPUT_INVALID", "llm_calls_in_verdict_path must be a nonnegative integer")
+    return dict(payload)
+
+
+def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
+    from .cli import verify_bundle_snapshot
+
+    raw_dir = args.get("bundle_dir")
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise CliError("ARGUMENTS_INVALID", "'bundle_dir' must be a non-empty string path")
+
+    pubkey_path: Path | None = None
+    if "pubkey_path" in args:
+        pubkey_raw = args["pubkey_path"]
+        if not isinstance(pubkey_raw, str) or not pubkey_raw.strip():
+            raise CliError(
+                "ARGUMENTS_INVALID",
+                "'pubkey_path' must be a non-empty string path when supplied",
+            )
+        pubkey_path = Path(pubkey_raw.strip())
+
+    raw_legacy = args.get("allow_legacy_sig", False)
+    if type(raw_legacy) is not bool:
+        raise CliError("ARGUMENTS_INVALID", "'allow_legacy_sig' must be a boolean")
+    allow_legacy_sig = raw_legacy
+
+    bundle_path = Path(raw_dir)
+    try:
+        snapshot = verify_bundle_snapshot(
+            bundle_path,
+            pubkey=pubkey_path,
+            allow_legacy_sig=allow_legacy_sig,
+        )
+    except CliError as exc:
+        if exc.code == "ARGUMENTS_INVALID":
+            raise
+        return {
+            "command": "bundle",
+            "verified": False,
+            "exit_code": 3,
+            "status": "tamper" if exc.exit_code == 1 else "invalid",
+            "error": exc.code,
+            "message": str(exc),
+            "bundle_dir": str(bundle_path),
+            "manifest_sha256": None,
+        }
+
+    verified_payload = _validate_verified_payload(snapshot.to_cli_result())
+    result: dict[str, Any] = {
+        "command": "bundle",
+        "status": "pass",
+        **verified_payload,
+        "verified": True,
+        "exit_code": 0,
+        "bundle_dir": str(bundle_path),
+    }
+    return result
+
+
 TOOL_HANDLERS = {
     "compare_rounding": _tool_compare_rounding,
     "verify_manifest_directory": _tool_verify_manifest_directory,
+    "verify_evidence_bundle": _tool_verify_evidence_bundle,
     "reconcile_multiset_rows": _tool_reconcile_multiset_rows,
 }
 

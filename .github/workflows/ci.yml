@@ -21,3 +21,56 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install pytest ".[cryptography]"
       - run: pytest -v
+      - run: bash tests/test_action.sh
+
+  action-self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: verify-pass
+        uses: ./
+        with:
+          bundle-dir: tests/fixtures/action/pass_bundle
+          pubkey: tests/fixtures/action/demo-pub.pem
+          fail-on-hold: 'true'
+      - id: verify-hold
+        uses: ./
+        with:
+          bundle-dir: tests/fixtures/action/hold_bundle
+          pubkey: tests/fixtures/action/demo-pub.pem
+          fail-on-hold: 'false'
+      - name: Pre-install for skip-install verification
+        run: |
+          set -euo pipefail
+          python3 -I -m pip install --disable-pip-version-check --no-input --quiet ".[cryptography]"
+      - id: verify-skip-install
+        uses: ./
+        with:
+          bundle-dir: tests/fixtures/action/pass_bundle
+          pubkey: tests/fixtures/action/demo-pub.pem
+          fail-on-hold: 'true'
+          skip-install: 'true'
+      - name: Assert composite action outputs
+        env:
+          PASS_VERDICT: ${{ steps.verify-pass.outputs.verdict }}
+          PASS_SIG: ${{ steps.verify-pass.outputs.signature_verified }}
+          PASS_MATCHED: ${{ steps.verify-pass.outputs.matched_count }}
+          PASS_ACTION_RC: ${{ steps.verify-pass.outputs.action_exit_code }}
+          PASS_VERIFIER_RC: ${{ steps.verify-pass.outputs.verifier_exit_code }}
+          HOLD_VERDICT: ${{ steps.verify-hold.outputs.verdict }}
+          HOLD_DRIFT: ${{ steps.verify-hold.outputs.drift_count }}
+          HOLD_ACTION_RC: ${{ steps.verify-hold.outputs.action_exit_code }}
+          SKIP_VERDICT: ${{ steps.verify-skip-install.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          test "${PASS_VERDICT}" = "PASS_READY_FOR_RELEASE"
+          test "${PASS_SIG}" = "true"
+          test "${PASS_MATCHED}" = "8"
+          test "${PASS_ACTION_RC}" = "0"
+          test "${PASS_VERIFIER_RC}" = "0"
+          test "${HOLD_VERDICT}" = "HOLD_REGRESSION_DETECTED"
+          test "${HOLD_DRIFT}" = "3"
+          test "${HOLD_ACTION_RC}" = "0"
+          test "${SKIP_VERDICT}" = "PASS_READY_FOR_RELEASE"

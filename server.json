@@ -1,18 +1,46 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "com.quorumproof/quorumproof-mcp",
-  "title": "QuorumProof Deterministic Verification",
-  "description": "Read-only SQL, ERP cutover, DMARC/SPF DNS, RDS cost, and offline Ed25519 verification tools.",
-  "websiteUrl": "https://quorumproof.com/",
+  "name": "io.github.Quorum-Proof/quorumproof-verify",
+  "title": "QuorumProof Offline Evidence Verifier",
+  "description": "Offline SHA-256 and Ed25519 evidence bundle verifier and decimal rounding comparator.",
+  "version": "0.1.0",
+  "websiteUrl": "https://quorumproof.com/tools/offline-evidence-bundle-verifier/",
   "repository": {
     "url": "https://github.com/Quorum-Proof/quorumproof-verify",
     "source": "github"
   },
-  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "quorumproof-verify",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/quorum-proof/quorumproof-verify:0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",
       "url": "https://quorumproof.com/mcp"
     }
-  ]
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "mcpName": "io.github.Quorum-Proof/quorumproof-verify",
+      "alternateDnsNamespace": "com.quorumproof/quorumproof-mcp",
+      "license": "MIT",
+      "verdictLlmCalls": 0,
+      "verdictNetworkEgressBytes": 0
+    }
+  }
 }

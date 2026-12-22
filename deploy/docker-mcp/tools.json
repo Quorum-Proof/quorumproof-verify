@@ -1,0 +1,86 @@
+[
+  {
+    "name": "compare_rounding",
+    "description": "Compare .NET MidpointRounding.ToEven vs SQL Server ROUND() using exact decimal arithmetic for one pair or a batch of rows. Zero network calls.",
+    "arguments": [
+      {
+        "name": "amount",
+        "type": "string",
+        "desc": "Base decimal amount (e.g. '1110.00')."
+      },
+      {
+        "name": "rate",
+        "type": "string",
+        "desc": "Rate as fraction ('0.0575') or percent ('5.75')."
+      },
+      {
+        "name": "rate_unit",
+        "type": "string",
+        "desc": "Whether rate is a fraction ('0.0575') or percent ('5.75')."
+      },
+      {
+        "name": "rows",
+        "type": "array",
+        "desc": "Optional batch list of {id?, amount, rate} objects."
+      }
+    ]
+  },
+  {
+    "name": "verify_manifest_directory",
+    "description": "Verify a local directory's MANIFEST.sha256 digests offline using symlink-safe POSIX dir_fd + O_NOFOLLOW reads.",
+    "arguments": [
+      {
+        "name": "directory",
+        "type": "string",
+        "desc": "Path to directory containing MANIFEST.sha256."
+      },
+      {
+        "name": "fail_on_extra",
+        "type": "boolean",
+        "desc": "Flag unmanifested extra regular files as failure."
+      }
+    ]
+  },
+  {
+    "name": "verify_evidence_bundle",
+    "description": "Verify a QuorumProof evidence bundle directory offline (MANIFEST.sha256 digests, SHA-256 check chain, integer cent deltas, verdict parity, and optional Ed25519 signature).",
+    "arguments": [
+      {
+        "name": "bundle_dir",
+        "type": "string",
+        "desc": "Path to bundle directory containing MANIFEST.sha256, evidence_bundle.json, and RELEASE-SIGNOFF.md."
+      },
+      {
+        "name": "pubkey_path",
+        "type": "string",
+        "desc": "Optional path to a trusted Ed25519 public key PEM file."
+      },
+      {
+        "name": "allow_legacy_sig",
+        "type": "boolean",
+        "desc": "Accept legacy raw 64-byte MANIFEST.sha256.sig when MANIFEST.sig.json is absent."
+      }
+    ]
+  },
+  {
+    "name": "reconcile_multiset_rows",
+    "description": "Compare two lists of row objects as exact multisets (equivalent to GROUP BY / EXCEPT ALL), catching swapped duplicate rows that fool count, sum, and SQL EXCEPT.",
+    "arguments": [
+      {
+        "name": "left_rows",
+        "type": "array",
+        "desc": "Baseline/source dataset rows."
+      },
+      {
+        "name": "right_rows",
+        "type": "array",
+        "desc": "Target/migrated dataset rows."
+      },
+      {
+        "name": "keys",
+        "type": "array",
+        "desc": "Optional subset of field names to compare per row."
+      }
+    ]
+  }
+]

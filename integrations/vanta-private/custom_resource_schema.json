@@ -1,0 +1,41 @@
+{
+  "schemaName": "QuorumProofReleaseEvidenceBundle",
+  "integrationType": "private",
+  "description": "Offline-verified SHA-256 and Ed25519 QuorumProof release evidence bundle mapped to PCAOB AS 2201, SOX 404 ITGC, and SOC 2 CC8.1.",
+  "customPropertiesSchema": {
+    "verdict": { "type": "STRING", "required": true },
+    "releaseApproved": { "type": "BOOLEAN", "required": true },
+    "signatureVerified": { "type": "BOOLEAN", "required": true },
+    "bundleManifestSha256": { "type": "STRING", "required": true },
+    "chainHeadSha256": { "type": "STRING", "required": true },
+    "sourceSnapshotSha256": { "type": "STRING", "required": false },
+    "scenario": { "type": "STRING", "required": true },
+    "environment": { "type": "STRING", "required": true },
+    "releaseRef": { "type": "STRING", "required": true },
+    "evaluatedAtUtc": { "type": "STRING", "required": false },
+    "totalChecks": { "type": "NUMBER", "required": true },
+    "matchedChecks": { "type": "NUMBER", "required": true },
+    "driftChecks": { "type": "NUMBER", "required": true },
+    "netDeltaCents": { "type": "NUMBER", "required": true },
+    "absDeltaCents": { "type": "NUMBER", "required": true },
+    "failedRecordIds": { "type": "STRING_ARRAY", "required": true },
+    "llmCallsInVerdictPath": { "type": "NUMBER", "required": true },
+    "controlFrameworks": { "type": "STRING_ARRAY", "required": true },
+    "mappedControls": { "type": "STRING_ARRAY", "required": true },
+    "pcaobAs2201Compliant": { "type": "BOOLEAN", "required": true },
+    "sox404ItgcCompliant": { "type": "BOOLEAN", "required": true },
+    "soc2Cc81Compliant": { "type": "BOOLEAN", "required": true }
+  },
+  "recommendedVantaCustomTests": [
+    {
+      "name": "PCAOB AS 2201 / SOX 404 ITGC Release Evidence Signed and Zero-Drift",
+      "controls": ["PCAOB-AS-2201", "SOX-404-ITGC"],
+      "passCondition": "releaseApproved == true AND signatureVerified == true AND driftChecks == 0 AND llmCallsInVerdictPath == 0"
+    },
+    {
+      "name": "SOC 2 CC8.1 Production Change Verification Gate",
+      "controls": ["SOC2-CC8.1"],
+      "passCondition": "soc2Cc81Compliant == true AND verdict == 'PASS_READY_FOR_RELEASE'"
+    }
+  ]
+}
