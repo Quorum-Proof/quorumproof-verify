@@ -2,6 +2,14 @@
 
 All notable changes to `quorumproof-verify` will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- SLH-DSA signatures are verified by this package itself (`slh_dsa.py`, FIPS 205, standard library only). Before, it asked the OpenSSL at one of five fixed paths and trusted its exit code. Somebody who could write to one of those folders could put a link to any program that always succeeds there, and every signature passed. No release contained that code.
+
+### Changed
+- SLH-DSA verification works on every machine, also without OpenSSL 3.5. The error `SLH_DSA_VERIFICATION_UNAVAILABLE` is gone.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
