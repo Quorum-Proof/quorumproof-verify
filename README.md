@@ -78,10 +78,11 @@ quorumproof-verify manifest verify ./dist-release --pubkey release-ed25519.pub.p
 # Offline SHA-256 and hash-chain verification (reports INTEGRITY_OK_UNSIGNED when unsigned)
 quorumproof-verify bundle ./evidence-dir --json
 
-# Signed integrity verification (exits 0 when crypto/chain integrity holds; gate CI on JSON verdict == PASS_READY_FOR_RELEASE)
+# Signed integrity verification (exits 0 when crypto/chain integrity holds). The JSON verdict PASS_READY_FOR_RELEASE is about the evidence.
+# It does not allow a release: release_authorized stays false until --release-policy can verify the tripwire anchor.
 quorumproof-verify bundle ./evidence-dir --pubkey trusted-ed25519.pub.pem --strict --json
 
-# Dual classical + Category-5 FIPS-205 SLH-DSA witness verification (uses trusted system OpenSSL 3.5+)
+# Dual classical + Category-5 FIPS-205 SLH-DSA witness verification (no OpenSSL needed: the check is part of this package)
 quorumproof-verify bundle ./evidence-dir \
   --pubkey trusted-ed25519.pub.pem \
   --slh-dsa-pubkey trusted-slh-dsa.pub.pem \

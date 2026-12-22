@@ -45,14 +45,17 @@ def _find_slh_openssl() -> str | None:
                 continue
         except OSError:
             continue
-        probe = subprocess.run(
-            [resolved, "list", "-signature-algorithms"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C", "OPENSSL_CONF": "/dev/null"},
-        )
+        try:
+            probe = subprocess.run(
+                [resolved, "list", "-signature-algorithms"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C", "OPENSSL_CONF": "/dev/null"},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
         if probe.returncode == 0 and "SLH-DSA-SHA2-256f" in probe.stdout:
             return resolved
     return None
@@ -65,6 +68,8 @@ def _build_signed_bundle(
     extra_evidence: dict[str, Any] | None = None,
     extra_files: dict[str, bytes] | None = None,
     envelope_mutator: Any = None,
+    evidence_mutator: Any = None,
+    legacy: bool = False,
 ) -> tuple[Path, Path]:
     pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -95,9 +100,10 @@ def _build_signed_bundle(
     if extra_evidence:
         evidence.update(extra_evidence)
 
-    (bundle_dir / "evidence_bundle.json").write_text(
-        json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    evidence_text = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
+    if evidence_mutator is not None:
+        evidence_text = evidence_mutator(evidence_text)
+    (bundle_dir / "evidence_bundle.json").write_text(evidence_text, encoding="utf-8")
     (bundle_dir / "RELEASE-SIGNOFF.md").write_text("# Release signoff\n", encoding="utf-8")
 
     manifest_files = ["evidence_bundle.json", "RELEASE-SIGNOFF.md"]
@@ -117,6 +123,9 @@ def _build_signed_bundle(
     pub_pem = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
     pub_path = tmp_path / "trusted-ed25519.pub.pem"
     pub_path.write_bytes(pub_pem)
+    if legacy:
+        (bundle_dir / "MANIFEST.sha256.sig").write_bytes(key.sign(manifest_bytes))
+        return bundle_dir, pub_path
 
     manifest_sha = _digest(manifest_bytes)
     key_id = "ed25519:" + _digest(pub_pem.strip())[:16]
@@ -157,11 +166,21 @@ def _invoke(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[s
     return code, report
 
 
-def test_refuses_cents_beyond_int64(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    bundle_dir, pub_path = _build_signed_bundle(tmp_path, cents=(1 << 64) + 1)
+@pytest.mark.parametrize("cents", [1 << 63, (1 << 64) - 1, (1 << 64) + 1])
+def test_refuses_cents_beyond_int64(tmp_path: Path, capsys: pytest.CaptureFixture[str], cents: int) -> None:
+    bundle_dir, pub_path = _build_signed_bundle(tmp_path, cents=cents)
     code, report = _invoke(capsys, "bundle", str(bundle_dir), "--pubkey", str(pub_path), "--strict")
     assert code == 3
     assert report["error"] == "CHECK_CENTS_OUT_OF_INT64_RANGE"
+
+
+@pytest.mark.parametrize("cents", [(1 << 63) - 1, -(1 << 63)])
+def test_accepts_the_last_cents_that_fit_int64(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cents: int
+) -> None:
+    bundle_dir, pub_path = _build_signed_bundle(tmp_path, cents=cents)
+    code, report = _invoke(capsys, "bundle", str(bundle_dir), "--pubkey", str(pub_path), "--strict")
+    assert (code, report["verdict"]) == (0, "PASS_READY_FOR_RELEASE")
 
 
 def test_refuses_cents_negative_beyond_int64(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -373,12 +392,14 @@ def test_slh_dsa_witness_valid_and_corrupted(
         check=True,
         capture_output=True,
         env=env,
+        timeout=30,
     )
     subprocess.run(
         [ossl, "pkey", "-in", str(slh_priv), "-pubout", "-out", str(slh_pub)],
         check=True,
         capture_output=True,
         env=env,
+        timeout=30,
     )
     slh_pub_bytes = slh_pub.read_bytes()
     slh_kid = "slh-dsa-sha2-256f:" + _digest(slh_pub_bytes.strip())[:16]
@@ -399,6 +420,7 @@ def test_slh_dsa_witness_valid_and_corrupted(
             check=True,
             capture_output=True,
             env=env,
+            timeout=30,
         )
         envelope["signatures"].append(
             {
@@ -511,7 +533,7 @@ def test_slh_dsa_negative_pem_and_missing_envelope(
     assert c2 == 3
     assert r2["error"] == "ENVELOPE_MISSING_SLH_DSA_SIGNATURE"
 
-    # Missing envelope with --slh-dsa-pubkey -> rejected even with --allow-legacy-sig
+    # Missing envelope with --slh-dsa-pubkey -> rejected
     (bundle_dir / "MANIFEST.sig.json").unlink()
     c3, r3 = _invoke(
         capsys,
@@ -525,22 +547,24 @@ def test_slh_dsa_negative_pem_and_missing_envelope(
     assert c3 == 3
     assert r3["error"] == "MISSING_SLH_DSA_ENVELOPE"
 
+    # A valid legacy signature is accepted where it is allowed, and never stands in for SLH-DSA
+    legacy_dir, legacy_pub = _build_signed_bundle(tmp_path / "legacy", legacy=True)
+    allowed = ("bundle", str(legacy_dir), "--pubkey", str(legacy_pub), "--allow-legacy-sig", "--strict")
+    c4, r4 = _invoke(capsys, *allowed)
+    assert (c4, r4["suites_verified"]) == (0, ["ed25519-legacy"])
+    c5, r5 = _invoke(capsys, *allowed, "--slh-dsa-pubkey", str(dummy_slh_pub), "--require-slh-dsa")
+    assert (c5, r5["error"]) == (3, "MISSING_SLH_DSA_ENVELOPE")
+
 
 def test_refuses_non_finite_float_in_evidence_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    bundle_dir, pub_path = _build_signed_bundle(tmp_path)
-    ev_path = bundle_dir / "evidence_bundle.json"
-    raw = ev_path.read_text(encoding="utf-8").replace(
-        '"pack": "order_to_invoice",', '"overflow": 1e999, "pack": "order_to_invoice",'
-    )
-    ev_path.write_text(raw, encoding="utf-8")
-    manifest = "".join(
-        f"{_digest((bundle_dir / name).read_bytes())}  {name}\n"
-        for name in ("evidence_bundle.json", "RELEASE-SIGNOFF.md")
-    )
-    (bundle_dir / "MANIFEST.sha256").write_text(manifest, encoding="utf-8")
-    code, report = _invoke(capsys, "bundle", str(bundle_dir), "--strict")
+    def add_overflow(raw: str) -> str:
+        assert raw.count('"pack": "order_to_invoice",') == 1
+        return raw.replace('"pack": "order_to_invoice",', '"overflow": 1e999, "pack": "order_to_invoice",')
+
+    # Hashed and signed with the overflow in it, so nothing else is wrong with the bundle
+    bundle_dir, pub_path = _build_signed_bundle(tmp_path, evidence_mutator=add_overflow)
+    code, report = _invoke(capsys, "bundle", str(bundle_dir), "--pubkey", str(pub_path), "--strict")
     assert code == 3
     assert report["error"] == "EVIDENCE_JSON_INVALID"
-

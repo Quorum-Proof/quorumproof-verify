@@ -11,7 +11,6 @@ import math
 import os
 import re
 import stat
-import subprocess
 import tempfile
 import unicodedata
 from collections import Counter
@@ -19,6 +18,8 @@ from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, NoReturn
+
+from . import slh_dsa
 
 MANIFEST = "MANIFEST.sha256"
 EVIDENCE = "evidence_bundle.json"
@@ -52,13 +53,6 @@ _SLH_SPKI_PREFIX_TO_ALG: dict[bytes, str] = {
     bytes.fromhex("3050300b060960864801650304031f034100"): "slh-dsa-shake-256f",
     bytes.fromhex("3050300b060960864801650304031e034100"): "slh-dsa-shake-256s",
 }
-TRUSTED_OPENSSL_PATHS: tuple[str, ...] = (
-    "/opt/homebrew/opt/openssl@4/bin/openssl",
-    "/opt/homebrew/opt/openssl@3.5/bin/openssl",
-    "/opt/homebrew/bin/openssl",
-    "/usr/local/bin/openssl",
-    "/usr/bin/openssl",
-)
 MAX_SLH_SIG_B64_CHARS = 131072
 
 DEFAULT_VCS_EXCLUDES = frozenset(
@@ -655,38 +649,8 @@ def _parse_single_public_key_pem(pem_bytes: bytes) -> bytes:
     return base64.b64decode(body, validate=True)
 
 
-def _find_trusted_openssl() -> str:
-    """Resolve OpenSSL strictly from pinned trusted non-writable system paths."""
-    my_uid = os.getuid()
-    for candidate in TRUSTED_OPENSSL_PATHS:
-        try:
-            resolved = os.path.realpath(candidate)
-            st = os.lstat(resolved)
-            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) != 0:
-                continue
-            if st.st_uid not in (0, my_uid):
-                continue
-            parent_st = os.lstat(os.path.dirname(resolved))
-            if not stat.S_ISDIR(parent_st.st_mode) or (parent_st.st_mode & 0o022) != 0:
-                continue
-            if parent_st.st_uid not in (0, my_uid):
-                continue
-            if any(
-                (os.lstat(ancestor).st_mode & 0o002) != 0
-                for ancestor in Path(resolved).parents
-            ):
-                continue
-        except OSError:
-            continue
-        return resolved
-    raise CliError(
-        "SLH_DSA_VERIFICATION_UNAVAILABLE",
-        "No trusted OpenSSL binary found to verify SLH-DSA signatures",
-    )
-
-
 def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str:
-    """Verify Category-5 FIPS-205 SLH-DSA witness in MANIFEST.sig.json via trusted OpenSSL."""
+    """Verify Category-5 FIPS-205 SLH-DSA witness in MANIFEST.sig.json with the standard library."""
     pem = read_regular_file(
         pubkey, 65536, "SLH_DSA_PUBKEY_INVALID", "SLH-DSA public key PEM"
     )
@@ -756,52 +720,12 @@ def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str
     }
     signing_bytes = SIGNATURE_DOMAIN + canonical_json(payload)
 
-    ossl = _find_trusted_openssl()
-    with tempfile.TemporaryDirectory(prefix="qp_vfy_slh_") as td:
-        os.chmod(td, 0o700)
-        pub_p = Path(td) / "pub.pem"
-        msg_p = Path(td) / "msg.bin"
-        sig_p = Path(td) / "sig.bin"
-        pub_p.write_bytes(pem_stripped + b"\n")
-        msg_p.write_bytes(signing_bytes)
-        sig_p.write_bytes(sig_bytes)
-        try:
-            proc = subprocess.run(
-                [
-                    ossl,
-                    "pkeyutl",
-                    "-verify",
-                    "-pubin",
-                    "-inkey",
-                    str(pub_p),
-                    "-rawin",
-                    "-in",
-                    str(msg_p),
-                    "-sigfile",
-                    str(sig_p),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "LC_ALL": "C",
-                    "LANG": "C",
-                    "OPENSSL_CONF": "/dev/null",
-                },
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CliError(
-                "SLH_DSA_VERIFICATION_UNAVAILABLE",
-                f"Failed to invoke OpenSSL for SLH-DSA verification: {exc}",
-            ) from exc
-        if proc.returncode != 0:
-            raise CliError(
-                "SLH_DSA_SIGNATURE_INVALID",
-                "SLH-DSA signature verification failed",
-                1,
-            )
+    if not slh_dsa.verify(detected_alg, der[18:], signing_bytes, sig_bytes):
+        raise CliError(
+            "SLH_DSA_SIGNATURE_INVALID",
+            "SLH-DSA signature verification failed",
+            1,
+        )
     return detected_alg
 
 
