@@ -926,6 +926,9 @@ def _report(
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        # Redirected output uses the ANSI code page, which cannot hold every file name.
+        sys.stdout.reconfigure(errors="backslashreplace")
     args = None
     try:
         args = _parser().parse_args(arguments)

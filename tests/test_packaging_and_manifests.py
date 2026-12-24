@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -52,6 +53,8 @@ def test_skill_doc_cli_commands_work(tmp_path):
     assert "quorumproof-verify manifest verify . --manifest ./MANIFEST.sha256" in skill
 
     env = {"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"}
+    if "SYSTEMROOT" in os.environ:  # Python 3.10 on Windows cannot start without it
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     r = subprocess.run(
         [sys.executable, "-m", "quorumproof_verify.cli", "rounding", "--amount", "1110.00", "--rate", "5.75", "--rate-unit", "percent"],
         cwd=str(ROOT),
