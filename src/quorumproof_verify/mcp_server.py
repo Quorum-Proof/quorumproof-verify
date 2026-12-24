@@ -6,7 +6,7 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
 1. compare_rounding: Compare .NET MidpointRounding.ToEven vs SQL Server ROUND() on one or
    more exact decimal amount/rate pairs.
 2. verify_manifest_directory: Verify MANIFEST.sha256 digests in a local folder offline
-   using POSIX dir_fd + O_NOFOLLOW reads (never follows symlinks).
+   using POSIX dir_fd + O_NOFOLLOW reads or the Windows equivalent (never follows links).
 3. reconcile_multiset_rows: Detect swapped duplicate rows between two datasets using
    exact multiset counts (catching discrepancies that pass row-count, sum, and SQL EXCEPT).
 """
@@ -80,7 +80,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "verify_manifest_directory",
         "description": (
             "Verify a local directory's MANIFEST.sha256 digests offline using symlink-safe "
-            "POSIX dir_fd + O_NOFOLLOW reads."
+            "POSIX dir_fd + O_NOFOLLOW reads, or the Windows equivalent."
         ),
         "inputSchema": {
             "type": "object",

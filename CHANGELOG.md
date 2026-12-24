@@ -4,6 +4,12 @@ All notable changes to `quorumproof-verify` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `bundle`, `manifest` and the MCP tool `verify_manifest_directory` work on Windows. `_winopen.py` opens every path component relative to the handle of its parent, refuses symlinks, junctions and mounted folders, and requires the exact name on disk. Before, Windows always got `BUNDLE_PLATFORM_UNSUPPORTED`.
+
+### Fixed
+- A public key file saved with CRLF line ends keeps its key ID. Before, Git for Windows could turn a good report into `ED25519_KEY_ID_MISMATCH`.
+
 ### Security
 - SLH-DSA signatures are verified by this package itself (`slh_dsa.py`, FIPS 205, standard library only). Before, it asked the OpenSSL at one of five fixed paths and trusted its exit code. Somebody who could write to one of those folders could put a link to any program that always succeeds there, and every signature passed. No release contained that code.
 

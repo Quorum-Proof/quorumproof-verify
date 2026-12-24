@@ -28,6 +28,8 @@ def _canonical_json(obj: Any) -> bytes:
 
 
 def _find_slh_openssl() -> str | None:
+    if os.name == "nt":
+        return None
     my_uid = os.getuid()
     for candidate in (
         "/opt/homebrew/opt/openssl@4/bin/openssl",
