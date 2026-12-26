@@ -1,1 +1,3 @@
 .github/workflows/*.lock.yml linguist-generated=true
+# Manifest fixtures must retain their exact bytes on Windows checkouts.
+tests/fixtures/action/** -text
