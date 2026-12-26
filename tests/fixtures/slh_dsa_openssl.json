@@ -1,0 +1,25 @@
+{
+  "manifest_sha256": "dcca7cc32b89ab1337486eafa51aed6aecfd8ff8bc4ea5f8741bbeadc5a7134d",
+  "signatures": {
+    "slh-dsa-sha2-256f": {
+      "key_id": "slh-dsa-sha2-256f:385ed367d141ba18",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMFAwCwYJYIZIAWUDBAMZA0EAvGSRRTHYp15bIj51sRbrk9Rg6WY1Z512bdlpvK/n\nXH7akY5lvrfTo6Vrwx8mvOle0bQlEE5mTH4cDHYzpHHThg==\n-----END PUBLIC KEY-----\n",
+      "signature_sha256": "f85b7b7e1299d1ae1d52612c04fe002b61e6f9478f2e8e68e1686f2a05ea2965"
+    },
+    "slh-dsa-sha2-256s": {
+      "key_id": "slh-dsa-sha2-256s:fc8a163864085312",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMFAwCwYJYIZIAWUDBAMYA0EA9IyyC33V9fAZqeW79l6zPEBMm1DIwlpXKCC3wy9z\nNb6jW2e00g9GH/KaRMobupDnfXpKH7UV6bGn0C2s6C+j6Q==\n-----END PUBLIC KEY-----\n",
+      "signature_sha256": "94a59f4262394f102ff61fc95af6793c4064efc786faf36097820a7990f93373"
+    },
+    "slh-dsa-shake-256f": {
+      "key_id": "slh-dsa-shake-256f:5937c9c8d05c7453",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMFAwCwYJYIZIAWUDBAMfA0EAFet8VJ3unCjSi8fkjuf245GzuB52wGoHTjaDpwTu\n74KYHhFA15Sk1whjxeAlkc+mlk+SvOnLbzTozohovTktsA==\n-----END PUBLIC KEY-----\n",
+      "signature_sha256": "f29bf6201c2e8aca86d9e1036e5d88b2e90929042edbcfd562ea3fc760f519ac"
+    },
+    "slh-dsa-shake-256s": {
+      "key_id": "slh-dsa-shake-256s:616285912571c1a0",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMFAwCwYJYIZIAWUDBAMeA0EApgWWQ/MWVKXP6ieBWWKI13o3nvPVXbk78slw9lR9\nBISc7K1EZwXLVwwIHeEGQ25Xy/mQuvuKCa59cQHIA5G0ZA==\n-----END PUBLIC KEY-----\n",
+      "signature_sha256": "23bb73577ea2bbadcdac786a2efc7d3bf917e6d090c2df896a5a2f2cabe5f07b"
+    }
+  }
+}

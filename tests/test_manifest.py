@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -394,19 +395,20 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
     (release_dir / "MANIFEST.sha256").unlink()
 
     # Unreadable subdirectory returns clean CliError JSON (exit 3) instead of traceback
-    locked_dir = release_dir / "locked"
-    locked_dir.mkdir()
-    locked_dir.chmod(0o000)
-    try:
-        pcode, preport = invoke(capsys, "manifest", "create", str(release_dir))
-        assert pcode == 3
-        assert preport["error"] == "MANIFEST_DIR_UNREADABLE"
-    finally:
-        locked_dir.chmod(0o755)
-        locked_dir.rmdir()
+    if os.name != "nt":  # chmod cannot lock a Windows folder
+        locked_dir = release_dir / "locked"
+        locked_dir.mkdir()
+        locked_dir.chmod(0o000)
+        try:
+            pcode, preport = invoke(capsys, "manifest", "create", str(release_dir))
+            assert pcode == 3
+            assert preport["error"] == "MANIFEST_DIR_UNREADABLE"
+        finally:
+            locked_dir.chmod(0o755)
+            locked_dir.rmdir()
 
     # Case-insensitive key collision on macOS/Windows and nonexistent/.. path traversal must fail cleanly
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         upper_out = priv_path.with_name(priv_path.name.upper())
         c3, c3_rep = invoke(
             capsys,
@@ -423,11 +425,12 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
 
     (release_dir / "MANIFEST.sha256").write_text(out_manifest.read_text(encoding="utf-8"), encoding="utf-8")
     dotdot_manifest = release_dir / "nonexistent" / ".." / "MANIFEST.sha256"
-    dcode, dreport = invoke(
-        capsys, "manifest", "verify", str(release_dir), "--manifest", str(dotdot_manifest)
-    )
-    assert dcode == 3
-    assert dreport["error"] == "BUNDLE_FILE_MISSING"
+    if os.name != "nt":  # Windows resolves "nonexistent\\.." without looking at the disk
+        dcode, dreport = invoke(
+            capsys, "manifest", "verify", str(release_dir), "--manifest", str(dotdot_manifest)
+        )
+        assert dcode == 3
+        assert dreport["error"] == "BUNDLE_FILE_MISSING"
     (release_dir / "MANIFEST.sha256").unlink()
 
     # Unsafe leading tilde filename rejected on create so verification never diverges
@@ -533,11 +536,15 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
     mcode, mrep = invoke(
         capsys, "manifest", "create", str(release_dir), "--output", str(missing_dotdot)
     )
-    assert mcode == 3
-    assert mrep["error"] == "MANIFEST_WRITE_FAILED"
+    if os.name == "nt":  # Windows resolves "no_such_parent\\.." without looking at the disk
+        assert mcode == 0
+        (release_dir / "bad_out.sha256").unlink()
+    else:
+        assert mcode == 3
+        assert mrep["error"] == "MANIFEST_WRITE_FAILED"
     assert not (release_dir / "no_such_parent").exists()
 
-    # Case-insensitive alias of manifest filename must not fail --strict on macOS/Windows
+    # Case-insensitive alias of manifest filename must not fail --strict on macOS (Windows wants the exact name)
     if sys.platform == "darwin":
         (release_dir / "custom_alias.sha256").write_text(
             out_manifest.read_text(encoding="utf-8"), encoding="utf-8"
@@ -556,7 +563,7 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
         assert arep["files_verified"] == 4
 
     # Default-named envelope case-alias must also work with --strict when --envelope is omitted
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         (release_dir / "manifest.sig.json").write_text("{}", encoding="utf-8")
         (release_dir / "MANIFEST.sha256").write_text(
             out_manifest.read_text(encoding="utf-8"), encoding="utf-8"
@@ -579,21 +586,10 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
     assert hrep["error"] == "MANIFEST_EXTRA_FILES"
 
     # Simulated case-sensitive filesystem where both MANIFEST.sha256 and manifest.sha256 share an inode MUST fail --strict
-    mock_entries = [type("E", (), {"name": n})() for n in ("MANIFEST.sha256", "manifest.sha256")]
-    real_lstat = crypto.os.lstat
-    fake_st = real_lstat(out_manifest)
-    with (
-        pytest.MonkeyPatch.context() as mp,
-    ):
-        class _Ctx:
-            def __enter__(self):  # type: ignore[no-untyped-def]
-                return mock_entries
-
-            def __exit__(self, *_a):  # type: ignore[no-untyped-def]
-                return False
-
-        mp.setattr(crypto.os, "scandir", lambda _fd: _Ctx())
-        mp.setattr(crypto.os, "lstat", lambda name, **_kw: fake_st)
+    fake_st = crypto.os.lstat(out_manifest)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(crypto, "_list_names", lambda _fd: ["MANIFEST.sha256", "manifest.sha256"])
+        mp.setattr(crypto, "_lstat_name", lambda _fd, _name: fake_st)
         found = crypto.walk_regular_files(
             99,
             extra_skip_relpaths=["MANIFEST.sha256"],

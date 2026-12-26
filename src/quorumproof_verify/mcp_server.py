@@ -6,7 +6,7 @@ JSON on stdin/stdout) with zero third-party runtime dependencies:
 1. compare_rounding: Compare .NET MidpointRounding.ToEven vs SQL Server ROUND() on one or
    more exact decimal amount/rate pairs.
 2. verify_manifest_directory: Verify MANIFEST.sha256 digests in a local folder offline
-   using POSIX dir_fd + O_NOFOLLOW reads (never follows symlinks).
+   using POSIX dir_fd + O_NOFOLLOW reads or the Windows equivalent (never follows links).
 3. verify_evidence_bundle: Verify a QuorumProof evidence bundle directory offline
    (MANIFEST.sha256 digests, SHA-256 check chain, integer cent deltas, verdict parity,
    and optional Ed25519 signature).
@@ -100,7 +100,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "verify_manifest_directory",
         "description": (
             "Verify a local directory's MANIFEST.sha256 digests offline using symlink-safe "
-            "POSIX dir_fd + O_NOFOLLOW reads."
+            "POSIX dir_fd + O_NOFOLLOW reads, or the Windows equivalent."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {

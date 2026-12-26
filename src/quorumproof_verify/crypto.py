@@ -1,4 +1,4 @@
-"""Safe POSIX descriptor-relative hashing, manifest, and Ed25519 helpers."""
+"""Safe descriptor-relative hashing, manifest, and Ed25519 helpers."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import math
 import os
 import re
 import stat
-import subprocess
 import tempfile
 import unicodedata
 from collections import Counter
@@ -19,6 +18,15 @@ from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, NoReturn
+
+from . import slh_dsa
+
+_winopen = None
+if os.name == "nt":
+    try:
+        from . import _winopen
+    except (ImportError, OSError, AttributeError):  # no ctypes, or a Windows call is missing
+        _winopen = None
 
 MANIFEST = "MANIFEST.sha256"
 EVIDENCE = "evidence_bundle.json"
@@ -52,13 +60,6 @@ _SLH_SPKI_PREFIX_TO_ALG: dict[bytes, str] = {
     bytes.fromhex("3050300b060960864801650304031f034100"): "slh-dsa-shake-256f",
     bytes.fromhex("3050300b060960864801650304031e034100"): "slh-dsa-shake-256s",
 }
-TRUSTED_OPENSSL_PATHS: tuple[str, ...] = (
-    "/opt/homebrew/opt/openssl@4/bin/openssl",
-    "/opt/homebrew/opt/openssl@3.5/bin/openssl",
-    "/opt/homebrew/bin/openssl",
-    "/usr/local/bin/openssl",
-    "/usr/bin/openssl",
-)
 MAX_SLH_SIG_B64_CHARS = 131072
 
 DEFAULT_VCS_EXCLUDES = frozenset(
@@ -164,33 +165,74 @@ def json_object(raw: bytes, code: str, name: str) -> dict[str, Any]:
     return value
 
 
-def require_posix_dir_fd() -> None:
-    """Verify POSIX dir_fd and O_NOFOLLOW support before opening directories."""
-    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+_NO_FOLLOW_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
+_NO_FOLLOW_DIR_FLAGS = _NO_FOLLOW_FLAGS | getattr(os, "O_DIRECTORY", 0)
+
+
+def require_safe_open() -> None:
+    """Stop unless this platform can open files below a directory without following links."""
+    if _winopen is None and (
+        os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")
+    ):
         raise CliError(
             "BUNDLE_PLATFORM_UNSUPPORTED",
-            "Verification requires POSIX descriptor-relative reads",
+            "Verification requires POSIX descriptor-relative reads or the Windows equivalent",
         )
 
 
+def _open_path(path: Path, *, directory: bool) -> int:
+    """Open a path the caller chose. Its last component may not be a link."""
+    require_safe_open()
+    if _winopen is not None:
+        return _winopen.open_path(path, directory=directory)
+    return os.open(path, _NO_FOLLOW_DIR_FLAGS if directory else _NO_FOLLOW_FLAGS)
+
+
+def _open_name(dir_fd: int, name: str, *, directory: bool) -> int:
+    """Open one path component below an open directory without following a link."""
+    if _winopen is not None:
+        return _winopen.open_at(dir_fd, name, directory=directory)
+    return os.open(
+        name, _NO_FOLLOW_DIR_FLAGS if directory else _NO_FOLLOW_FLAGS, dir_fd=dir_fd
+    )
+
+
+def _lstat_name(dir_fd: int, name: str) -> os.stat_result:
+    if _winopen is not None:
+        return _winopen.lstat_at(dir_fd, name)
+    return os.lstat(name, dir_fd=dir_fd)
+
+
+def _list_names(dir_fd: int) -> list[str]:
+    if _winopen is not None:
+        return _winopen.list_names(dir_fd)
+    with os.scandir(dir_fd) as entries:
+        return [entry.name for entry in entries]
+
+
+def _reason(exc: BaseException) -> str:
+    return f": {exc.strerror}" if isinstance(exc, OSError) and exc.strerror else ""
+
+
 def open_dir_nofollow(directory: Path, error_code: str = "UNSAFE_BUNDLE_ROOT") -> int:
-    """Open a directory without following symlinks on the final component."""
-    require_posix_dir_fd()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    """Open a directory without following a link on the final component."""
     try:
-        return os.open(directory, flags)
+        return _open_path(directory, directory=True)
     except (OSError, ValueError) as exc:
-        raise CliError(error_code, f"Cannot safely open directory {str(directory)!r}") from exc
+        raise CliError(
+            error_code, f"Cannot safely open directory {str(directory)!r}{_reason(exc)}"
+        ) from exc
 
 
 def _open_at(root_fd: int, name: str, stack: ExitStack) -> int:
     parts = name.split("/")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     parent = root_fd
     for directory in parts[:-1]:
-        parent = os.open(directory, flags | os.O_DIRECTORY, dir_fd=parent)
+        parent = _open_name(parent, directory, directory=True)
         stack.callback(os.close, parent)
-    fd = os.open(parts[-1], flags, dir_fd=parent)
+    fd = _open_name(parent, parts[-1], directory=False)
     stack.callback(os.close, fd)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
@@ -221,7 +263,7 @@ def read_at(root_fd: int, name: str, limit: int) -> bytes:
             raise
         except OSError as exc:
             raise CliError(
-                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}"
+                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}{_reason(exc)}"
             ) from exc
     return bytes(data)
 
@@ -251,7 +293,7 @@ def sha256_at_with_size(root_fd: int, name: str, limit: int | None = None) -> tu
             raise
         except OSError as exc:
             raise CliError(
-                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}"
+                "BUNDLE_FILE_UNREADABLE", f"Cannot safely read {name!r}{_reason(exc)}"
             ) from exc
     return hasher.hexdigest(), total
 
@@ -272,14 +314,14 @@ def required_file(root_fd: int, name: str, limit: int) -> bytes:
 
 def read_regular_file(path: Path, limit: int, error_code: str, label: str) -> bytes:
     """Read an arbitrary path safely without following symlinks."""
-    require_posix_dir_fd()
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(path, flags)
+        fd = _open_path(path, directory=False)
     except FileNotFoundError as exc:
         raise CliError(error_code, f"Missing {label}: {str(path)!r}") from exc
     except OSError as exc:
-        raise CliError(error_code, f"Cannot safely read {label}: {str(path)!r}") from exc
+        raise CliError(
+            error_code, f"Cannot safely read {label}: {str(path)!r}{_reason(exc)}"
+        ) from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -329,7 +371,8 @@ def write_regular_file(path: Path, data: bytes, error_code: str) -> None:
             written = 0
             while written < len(view):
                 written += os.write(fd, view[written:])
-            os.chmod(fd, 0o644)
+            if os.chmod in os.supports_fd:  # Windows files take their access from the folder
+                os.chmod(fd, 0o644)
         finally:
             os.close(fd)
         os.replace(tmp_path, resolved_target)
@@ -418,7 +461,7 @@ def _same_entry_via_case_probe(dir_fd: int, name: str, st: os.stat_result) -> bo
     if swapped == name:
         return False
     try:
-        alt = os.lstat(swapped, dir_fd=dir_fd)
+        alt = _lstat_name(dir_fd, swapped)
     except OSError:
         return False
     return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino)
@@ -440,21 +483,19 @@ def walk_regular_files(
 
     def _walk(dir_fd: int, prefix: str) -> None:
         try:
-            with os.scandir(dir_fd) as entries:
-                items = sorted(entries, key=lambda e: e.name)
+            names = sorted(_list_names(dir_fd))
         except OSError as exc:
             loc = prefix or "."
             raise CliError(
                 "MANIFEST_DIR_UNREADABLE", f"Cannot list directory {loc!r}: {exc}"
             ) from exc
-        folded_counts = Counter(fold_path_part(e.name) for e in items)
-        for entry in items:
-            name = entry.name
+        folded_counts = Counter(fold_path_part(name) for name in names)
+        for name in names:
             rel = f"{prefix}/{name}" if prefix else name
             if _is_excluded(rel, name, excludes, is_dir=True):
                 continue
             try:
-                st = os.lstat(name, dir_fd=dir_fd)
+                st = _lstat_name(dir_fd, name)
             except OSError as exc:
                 raise CliError(
                     "MANIFEST_FILE_UNREADABLE", f"Cannot inspect {rel!r}"
@@ -465,11 +506,7 @@ def walk_regular_files(
                 )
             if stat.S_ISDIR(st.st_mode):
                 try:
-                    sub_fd = os.open(
-                        name,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        dir_fd=dir_fd,
-                    )
+                    sub_fd = _open_name(dir_fd, name, directory=True)
                 except OSError as exc:
                     raise CliError(
                         "MANIFEST_DIR_UNREADABLE", f"Cannot open directory {rel!r}: {exc}"
@@ -604,6 +641,20 @@ def _parse_envelope(raw: bytes, manifest: bytes) -> tuple[str, dict[str, dict[st
     return manifest_digest, by_algorithm
 
 
+def _is_key_id(key_id: str, algorithm: str, pem: bytes) -> bool:
+    """True when the ID names this PEM file.
+
+    The ID is a digest of the file's text. Windows tools may save that text with CRLF line ends.
+    It is still the same key, so the text with LF line ends counts too. The ID is only a label:
+    the signature must still verify with the key in the file.
+    """
+    text = pem.strip()
+    return key_id in {
+        f"{algorithm}:{sha256_bytes(form)[:16]}"
+        for form in (text, text.replace(b"\r\n", b"\n"))
+    }
+
+
 def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes, bytes]:
     manifest_digest, by_algorithm = _parse_envelope(raw, manifest)
     ed25519 = by_algorithm.get("ed25519")
@@ -611,8 +662,8 @@ def _envelope_signature(raw: bytes, manifest: bytes, pem: bytes) -> tuple[bytes,
         raise CliError(
             "ENVELOPE_MISSING_ED25519_SIGNATURE", "Envelope lacks an Ed25519 signature"
         )
-    key_id = "ed25519:" + sha256_bytes(pem.strip())[:16]
-    if ed25519["key_id"] != key_id:
+    key_id = ed25519["key_id"]
+    if not _is_key_id(key_id, "ed25519", pem):
         raise CliError(
             "ED25519_KEY_ID_MISMATCH",
             "Envelope key ID differs from the supplied PEM",
@@ -655,38 +706,8 @@ def _parse_single_public_key_pem(pem_bytes: bytes) -> bytes:
     return base64.b64decode(body, validate=True)
 
 
-def _find_trusted_openssl() -> str:
-    """Resolve OpenSSL strictly from pinned trusted non-writable system paths."""
-    my_uid = os.getuid()
-    for candidate in TRUSTED_OPENSSL_PATHS:
-        try:
-            resolved = os.path.realpath(candidate)
-            st = os.lstat(resolved)
-            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) != 0:
-                continue
-            if st.st_uid not in (0, my_uid):
-                continue
-            parent_st = os.lstat(os.path.dirname(resolved))
-            if not stat.S_ISDIR(parent_st.st_mode) or (parent_st.st_mode & 0o022) != 0:
-                continue
-            if parent_st.st_uid not in (0, my_uid):
-                continue
-            if any(
-                (os.lstat(ancestor).st_mode & 0o002) != 0
-                for ancestor in Path(resolved).parents
-            ):
-                continue
-        except OSError:
-            continue
-        return resolved
-    raise CliError(
-        "SLH_DSA_VERIFICATION_UNAVAILABLE",
-        "No trusted OpenSSL binary found to verify SLH-DSA signatures",
-    )
-
-
 def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str:
-    """Verify Category-5 FIPS-205 SLH-DSA witness in MANIFEST.sig.json via trusted OpenSSL."""
+    """Verify Category-5 FIPS-205 SLH-DSA witness in MANIFEST.sig.json with the standard library."""
     pem = read_regular_file(
         pubkey, 65536, "SLH_DSA_PUBKEY_INVALID", "SLH-DSA public key PEM"
     )
@@ -719,9 +740,8 @@ def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str
             f"Envelope lacks a {detected_alg} signature",
         )
 
-    pem_stripped = pem.strip()
-    key_id = f"{detected_alg}:{sha256_bytes(pem_stripped)[:16]}"
-    if entry["key_id"] != key_id:
+    key_id = entry["key_id"]
+    if not _is_key_id(key_id, detected_alg, pem):
         raise CliError(
             "SLH_DSA_KEY_ID_MISMATCH",
             "Envelope SLH-DSA key ID differs from the supplied PEM",
@@ -756,52 +776,12 @@ def verify_slh_dsa_signature(root_fd: int, manifest: bytes, pubkey: Path) -> str
     }
     signing_bytes = SIGNATURE_DOMAIN + canonical_json(payload)
 
-    ossl = _find_trusted_openssl()
-    with tempfile.TemporaryDirectory(prefix="qp_vfy_slh_") as td:
-        os.chmod(td, 0o700)
-        pub_p = Path(td) / "pub.pem"
-        msg_p = Path(td) / "msg.bin"
-        sig_p = Path(td) / "sig.bin"
-        pub_p.write_bytes(pem_stripped + b"\n")
-        msg_p.write_bytes(signing_bytes)
-        sig_p.write_bytes(sig_bytes)
-        try:
-            proc = subprocess.run(
-                [
-                    ossl,
-                    "pkeyutl",
-                    "-verify",
-                    "-pubin",
-                    "-inkey",
-                    str(pub_p),
-                    "-rawin",
-                    "-in",
-                    str(msg_p),
-                    "-sigfile",
-                    str(sig_p),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "LC_ALL": "C",
-                    "LANG": "C",
-                    "OPENSSL_CONF": "/dev/null",
-                },
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CliError(
-                "SLH_DSA_VERIFICATION_UNAVAILABLE",
-                f"Failed to invoke OpenSSL for SLH-DSA verification: {exc}",
-            ) from exc
-        if proc.returncode != 0:
-            raise CliError(
-                "SLH_DSA_SIGNATURE_INVALID",
-                "SLH-DSA signature verification failed",
-                1,
-            )
+    if not slh_dsa.verify(detected_alg, der[18:], signing_bytes, sig_bytes):
+        raise CliError(
+            "SLH_DSA_SIGNATURE_INVALID",
+            "SLH-DSA signature verification failed",
+            1,
+        )
     return detected_alg
 
 

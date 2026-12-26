@@ -74,3 +74,19 @@ jobs:
           test "${HOLD_DRIFT}" = "3"
           test "${HOLD_ACTION_RC}" = "0"
           test "${SKIP_VERDICT}" = "PASS_READY_FOR_RELEASE"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install pytest ".[cryptography]"
+      - run: pytest -v

@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -52,6 +53,8 @@ def test_skill_doc_cli_commands_work(tmp_path):
     assert "quorumproof-verify manifest verify . --manifest ./MANIFEST.sha256" in skill
 
     env = {"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"}
+    if "SYSTEMROOT" in os.environ:  # Python 3.10 on Windows cannot start without it
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     r = subprocess.run(
         [sys.executable, "-m", "quorumproof_verify.cli", "rounding", "--amount", "1110.00", "--rate", "5.75", "--rate-unit", "percent"],
         cwd=str(ROOT),
@@ -85,3 +88,14 @@ def test_skill_doc_cli_commands_work(tmp_path):
         check=False,
     )
     assert r_verify.returncode == 0, r_verify.stdout + r_verify.stderr
+
+
+def test_readme_install_commands_use_the_github_source():
+    """Every documented install command must work as written."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    bare = [
+        line.strip()
+        for line in readme.splitlines()
+        if "pip install" in line and "quorumproof-verify" in line and "github.com/Quorum-Proof/quorumproof-verify" not in line
+    ]
+    assert bare == []
