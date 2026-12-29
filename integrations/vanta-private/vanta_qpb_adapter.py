@@ -25,6 +25,7 @@ Fail-closed invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -116,6 +117,64 @@ def _parse_single_verifier_json(raw_out: str) -> dict[str, Any]:
     return _validate_verifier_payload(parsed)
 
 
+def _validate_verdict_consistency(
+    verdict: Any, bundle_verdict: Any, signature_verified: Any
+) -> None:
+    """Enforce exact consistency between effective verdict, bundle_verdict, and signature_verified."""
+    if not isinstance(verdict, str) or verdict not in SUPPORTED_VERDICTS:
+        raise BundleVerificationError(
+            "VERIFIER_OUTPUT_INVALID", f"Unsupported or missing verdict: {verdict!r}"
+        )
+    if (
+        not isinstance(bundle_verdict, str)
+        or bundle_verdict not in SUPPORTED_BUNDLE_VERDICTS
+    ):
+        raise BundleVerificationError(
+            "VERIFIER_OUTPUT_INVALID",
+            f"Unsupported or missing bundle_verdict: {bundle_verdict!r}",
+        )
+    if type(signature_verified) is not bool:
+        raise BundleVerificationError(
+            "VERIFIER_OUTPUT_INVALID",
+            f"signature_verified must be a literal JSON boolean, got {type(signature_verified).__name__}",
+        )
+    expected_verdict = (
+        bundle_verdict
+        if signature_verified or bundle_verdict != "PASS_READY_FOR_RELEASE"
+        else "INTEGRITY_OK_UNSIGNED"
+    )
+    if verdict != expected_verdict:
+        raise BundleVerificationError(
+            "VERIFIER_OUTPUT_INVALID",
+            (
+                f"Contradictory verdict {verdict!r} for bundle_verdict "
+                f"{bundle_verdict!r} with signature_verified={signature_verified}"
+            ),
+        )
+
+
+def _validate_required_sha256(
+    value: Any, *, field_name: str, error_code: str
+) -> str:
+    if not isinstance(value, str) or not SHA256_HEX_RE.fullmatch(value):
+        raise BundleVerificationError(
+            error_code,
+            f"{field_name} must be a 64-char lowercase hex SHA-256 digest",
+        )
+    return value
+
+
+def _validate_optional_evidence_sha256(value: Any, *, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not SHA256_HEX_RE.fullmatch(value):
+        raise BundleVerificationError(
+            "EVIDENCE_DIGEST_INVALID",
+            f"{field_name} must be a 64-char lowercase hex SHA-256 digest when supplied",
+        )
+    return value
+
+
 def _validate_verifier_payload(parsed: Mapping[str, Any]) -> dict[str, Any]:
     """Validate required fields and strict types on a verifier result payload."""
     verdict = parsed.get("verdict")
@@ -125,42 +184,67 @@ def _validate_verifier_payload(parsed: Mapping[str, Any]) -> dict[str, Any]:
     chain_head_sha256 = parsed.get("chain_head_sha256")
     files_verified = parsed.get("files_verified")
 
-    if not isinstance(verdict, str) or verdict not in SUPPORTED_VERDICTS:
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID", f"Unsupported or missing verdict: {verdict!r}"
-        )
-    if not isinstance(bundle_verdict, str) or bundle_verdict not in SUPPORTED_BUNDLE_VERDICTS:
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID",
-            f"Unsupported or missing bundle_verdict: {bundle_verdict!r}",
-        )
-    if type(sig_verified) is not bool:
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID",
-            f"signature_verified must be a literal JSON boolean, got {type(sig_verified).__name__}",
-        )
-    if not isinstance(manifest_sha256, str) or not SHA256_HEX_RE.fullmatch(manifest_sha256):
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID", "manifest_sha256 must be a 64-char hex digest"
-        )
-    if not isinstance(chain_head_sha256, str) or not SHA256_HEX_RE.fullmatch(chain_head_sha256):
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID", "chain_head_sha256 must be a 64-char hex digest"
-        )
+    _validate_verdict_consistency(verdict, bundle_verdict, sig_verified)
+    _validate_required_sha256(
+        manifest_sha256,
+        field_name="manifest_sha256",
+        error_code="VERIFIER_OUTPUT_INVALID",
+    )
+    _validate_required_sha256(
+        chain_head_sha256,
+        field_name="chain_head_sha256",
+        error_code="VERIFIER_OUTPUT_INVALID",
+    )
     if type(files_verified) is not int or files_verified <= 0:
         raise BundleVerificationError(
             "VERIFIER_OUTPUT_INVALID", "files_verified must be a positive integer"
         )
-    if verdict == "PASS_READY_FOR_RELEASE" and sig_verified is not True:
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID",
-            "PASS_READY_FOR_RELEASE requires signature_verified == true",
-        )
-    if verdict == "INTEGRITY_OK_UNSIGNED" and sig_verified is not False:
-        raise BundleVerificationError(
-            "VERIFIER_OUTPUT_INVALID",
-            "INTEGRITY_OK_UNSIGNED cannot have signature_verified == true",
-        )
+    if "total_checks" in parsed:
+        total_checks = parsed["total_checks"]
+        if type(total_checks) is not int or total_checks <= 0:
+            raise BundleVerificationError(
+                "EMPTY_OR_INVALID_CHECKS",
+                "total_checks must be a positive integer",
+            )
+    if "matched_count" in parsed:
+        matched_count = parsed["matched_count"]
+        if type(matched_count) is not int or matched_count < 0:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "matched_count must be a nonnegative integer",
+            )
+    if "drift_count" in parsed:
+        drift_count = parsed["drift_count"]
+        if type(drift_count) is not int or drift_count < 0:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "drift_count must be a nonnegative integer",
+            )
+    if (
+        "total_checks" in parsed
+        and "matched_count" in parsed
+        and "drift_count" in parsed
+    ):
+        total_checks = parsed["total_checks"]
+        matched_count = parsed["matched_count"]
+        drift_count = parsed["drift_count"]
+        if matched_count + drift_count != total_checks:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "matched_count + drift_count must equal total_checks",
+            )
+        if bundle_verdict == "PASS_READY_FOR_RELEASE" and (
+            matched_count != total_checks or drift_count != 0
+        ):
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "PASS_READY_FOR_RELEASE requires matched_count == total_checks and drift_count == 0",
+            )
+        if bundle_verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "HOLD_REGRESSION_DETECTED requires drift_count > 0",
+            )
     return dict(parsed)
 
 
@@ -184,7 +268,12 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
 
     try:
         zf = zipfile.ZipFile(archive_path, "r")
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as exc:
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        UnicodeDecodeError,
+        OSError,
+    ) as exc:
         raise BundleVerificationError(
             "ARCHIVE_INVALID", f"Invalid .qpb zip archive: {exc}"
         ) from exc
@@ -270,6 +359,8 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
         zlib.error,
         EOFError,
         RuntimeError,
+        UnicodeDecodeError,
+        NotImplementedError,
         OSError,
     ) as exc:
         raise BundleVerificationError(
@@ -291,17 +382,74 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
     )
 
 
-def _extract_authenticated_str(evidence: Mapping[str, Any], *keys: str) -> str:
-    for key in keys:
-        val = evidence.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+def _collect_distinct_context_strings(
+    evidence: Mapping[str, Any], keys: tuple[str, ...], *, error_code: str
+) -> list[str]:
     input_ctx = evidence.get("input_context")
+    locations: list[Mapping[str, Any]] = [evidence]
     if isinstance(input_ctx, Mapping):
+        locations.append(input_ctx)
+
+    seen: list[str] = []
+    for loc in locations:
         for key in keys:
-            val = input_ctx.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+            if key not in loc or loc[key] is None:
+                continue
+            raw_val = loc[key]
+            if not isinstance(raw_val, str):
+                raise BundleVerificationError(
+                    error_code,
+                    f"Verified evidence {key!r} must be a string, got {type(raw_val).__name__}",
+                )
+            cleaned = raw_val.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    return seen
+
+
+def _extract_authenticated_environment(evidence: Mapping[str, Any]) -> str:
+    """Resolve explicit environment labels across top-level and input_context before execution_mode."""
+    explicit = _collect_distinct_context_strings(
+        evidence,
+        ("environment", "target_environment"),
+        error_code="ENVIRONMENT_INVALID",
+    )
+    if len(explicit) > 1:
+        raise BundleVerificationError(
+            "ENVIRONMENT_CONFLICT",
+            f"Conflicting explicit environment labels in verified evidence: {explicit!r}",
+        )
+    if len(explicit) == 1:
+        return explicit[0]
+
+    fallback = _collect_distinct_context_strings(
+        evidence,
+        ("execution_mode",),
+        error_code="ENVIRONMENT_INVALID",
+    )
+    if len(fallback) > 1:
+        raise BundleVerificationError(
+            "ENVIRONMENT_CONFLICT",
+            f"Conflicting execution_mode labels in verified evidence: {fallback!r}",
+        )
+    return fallback[0] if fallback else ""
+
+
+def _extract_authenticated_release_ref(evidence: Mapping[str, Any]) -> str:
+    """Resolve release reference labels by key precedence across top-level and input_context."""
+    for key in ("release_ref", "commit_sha", "git_sha", "release_id"):
+        values = _collect_distinct_context_strings(
+            evidence,
+            (key,),
+            error_code="RELEASE_REF_INVALID",
+        )
+        if len(values) > 1:
+            raise BundleVerificationError(
+                "RELEASE_REF_CONFLICT",
+                f"Conflicting {key!r} labels in verified evidence: {values!r}",
+            )
+        if len(values) == 1:
+            return values[0]
     return ""
 
 
@@ -347,7 +495,10 @@ def verify_bundle_offline(
                 "Refusing to sync unsigned bundle while require_signature=True",
             )
 
-        evidence = snapshot.evidence
+        try:
+            evidence = snapshot.evidence
+        except CliError as exc:
+            raise BundleVerificationError(exc.code, str(exc), exit_code=3) from exc
         if not isinstance(evidence, Mapping):
             raise BundleVerificationError(
                 "EVIDENCE_INVALID", "Verified snapshot did not contain an evidence object"
@@ -360,40 +511,109 @@ def verify_bundle_offline(
                 "Verified evidence must explicitly record a nonnegative integer llm_calls_in_verdict_path",
             )
 
-        checks = list(evidence.get("checks", []))
+        raw_checks = evidence.get("checks")
+        if not isinstance(raw_checks, list) or len(raw_checks) == 0:
+            raise BundleVerificationError(
+                "EMPTY_OR_INVALID_CHECKS",
+                "Verified evidence must contain a nonempty checks array",
+            )
         matched_checks = snapshot.matched_count
         drift_checks = snapshot.drift_count
         total_checks = snapshot.total_checks
-        if len(checks) != total_checks or matched_checks + drift_checks != total_checks:
+        if (
+            type(total_checks) is not int
+            or type(matched_checks) is not int
+            or type(drift_checks) is not int
+            or total_checks <= 0
+            or matched_checks < 0
+            or drift_checks < 0
+        ):
+            raise BundleVerificationError(
+                "EMPTY_OR_INVALID_CHECKS",
+                "Verified evidence must record positive total_checks and nonnegative check counts",
+            )
+        if (
+            len(raw_checks) != total_checks
+            or matched_checks + drift_checks != total_checks
+        ):
             raise BundleVerificationError(
                 "EVIDENCE_COUNT_MISMATCH",
                 "Verified check count disagrees with evidence checks array",
             )
 
-        failed_ids = tuple(
-            str(item.get("invoice_or_order", ""))
-            for item in checks
-            if not bool(item.get("passed"))
-        )
-        net_delta = sum(int(item["delta_cents"]) for item in checks)
-        abs_delta = sum(abs(int(item["delta_cents"])) for item in checks)
+        failed_ids_list: list[str] = []
+        computed_matched = 0
+        computed_drift = 0
+        net_delta = 0
+        abs_delta = 0
+        for idx, item in enumerate(raw_checks):
+            if not isinstance(item, Mapping):
+                raise BundleVerificationError(
+                    "CHECK_TYPE_INVALID",
+                    f"Evidence check at index {idx} must be a mapping",
+                )
+            passed_val = item.get("passed")
+            delta_val = item.get("delta_cents")
+            if type(passed_val) is not bool or type(delta_val) is not int:
+                raise BundleVerificationError(
+                    "CHECK_TYPE_INVALID",
+                    f"Evidence check at index {idx} must have boolean passed and integer delta_cents",
+                )
+            if passed_val:
+                computed_matched += 1
+            else:
+                computed_drift += 1
+                rec_id = item.get("invoice_or_order")
+                failed_ids_list.append(rec_id if isinstance(rec_id, str) else "")
+            net_delta += delta_val
+            abs_delta += abs(delta_val)
 
-        auth_release_ref = _extract_authenticated_str(
-            evidence, "release_ref", "commit_sha", "git_sha", "release_id"
+        if computed_matched != matched_checks or computed_drift != drift_checks:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "Recomputed check pass/drift counts disagree with verified summary counts",
+            )
+
+        bundle_verdict = str(verified_payload["bundle_verdict"])
+        if bundle_verdict == "PASS_READY_FOR_RELEASE" and (
+            matched_checks != total_checks or drift_checks != 0
+        ):
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "PASS_READY_FOR_RELEASE requires matched_checks == total_checks and drift_checks == 0",
+            )
+        if bundle_verdict == "HOLD_REGRESSION_DETECTED" and drift_checks == 0:
+            raise BundleVerificationError(
+                "EVIDENCE_COUNT_MISMATCH",
+                "HOLD_REGRESSION_DETECTED requires at least one drift check",
+            )
+
+        failed_ids = tuple(failed_ids_list)
+        source_snapshot_sha256 = _validate_optional_evidence_sha256(
+            evidence.get("source_snapshot_sha256"),
+            field_name="source_snapshot_sha256",
         )
-        auth_environment = _extract_authenticated_str(
-            evidence, "environment", "target_environment", "execution_mode"
+        auth_release_ref = _extract_authenticated_release_ref(evidence)
+        auth_environment = _extract_authenticated_environment(evidence)
+
+        raw_scenario = evidence.get("scenario")
+        scenario = (
+            raw_scenario.strip()
+            if isinstance(raw_scenario, str) and raw_scenario.strip()
+            else "quorumproof-release"
         )
+        raw_timestamp = evidence.get("timestamp_utc")
+        timestamp_utc = raw_timestamp.strip() if isinstance(raw_timestamp, str) else ""
 
         return VerifiedBundleSummary(
             verdict=str(verified_payload["verdict"]),
-            bundle_verdict=str(verified_payload["bundle_verdict"]),
+            bundle_verdict=bundle_verdict,
             signature_verified=signature_verified,
             manifest_sha256=snapshot.manifest_sha256,
             chain_head_sha256=snapshot.chain_head_sha256,
-            source_snapshot_sha256=str(evidence.get("source_snapshot_sha256", "")),
-            scenario=str(evidence.get("scenario", "quorumproof-release")),
-            timestamp_utc=str(evidence.get("timestamp_utc", "")),
+            source_snapshot_sha256=source_snapshot_sha256,
+            scenario=scenario,
+            timestamp_utc=timestamp_utc,
             total_checks=total_checks,
             matched_checks=matched_checks,
             drift_checks=drift_checks,
@@ -420,6 +640,25 @@ def _resolve_bound_release_and_environment(
     req_ref = release_ref.strip()
     req_env = environment.strip()
 
+    manifest_sha256 = _validate_required_sha256(
+        verified.manifest_sha256,
+        field_name="manifest_sha256",
+        error_code="EVIDENCE_DIGEST_INVALID",
+    )
+    chain_head_sha256 = _validate_required_sha256(
+        verified.chain_head_sha256,
+        field_name="chain_head_sha256",
+        error_code="EVIDENCE_DIGEST_INVALID",
+    )
+    if verified.source_snapshot_sha256 in ("", None):
+        source_snapshot_sha256 = ""
+    else:
+        source_snapshot_sha256 = _validate_required_sha256(
+            verified.source_snapshot_sha256,
+            field_name="source_snapshot_sha256",
+            error_code="EVIDENCE_DIGEST_INVALID",
+        )
+
     if trusted_release_map is not None:
         if not req_ref:
             raise BundleVerificationError(
@@ -433,20 +672,25 @@ def _resolve_bound_release_and_environment(
                 f"release_ref {req_ref!r} is not present in trusted_release_map",
             )
         anchor_fields = {
-            "manifest_sha256": verified.manifest_sha256,
-            "chain_head_sha256": verified.chain_head_sha256,
-            "source_snapshot_sha256": verified.source_snapshot_sha256,
+            "manifest_sha256": manifest_sha256,
+            "chain_head_sha256": chain_head_sha256,
+            "source_snapshot_sha256": source_snapshot_sha256,
         }
         matched_anchors = 0
         for field_name, actual_val in anchor_fields.items():
             if field_name in entry and entry[field_name] is not None:
                 expected_val = entry[field_name]
-                if not isinstance(expected_val, str) or not expected_val.strip():
+                if not isinstance(expected_val, str) or not SHA256_HEX_RE.fullmatch(
+                    expected_val
+                ):
                     raise BundleVerificationError(
                         "RELEASE_MAP_INVALID",
-                        f"Trusted release map entry for {req_ref!r} has invalid {field_name}",
+                        (
+                            f"Trusted release map entry for {req_ref!r} has malformed "
+                            f"{field_name}; expected 64-char lowercase hex SHA-256"
+                        ),
                     )
-                if expected_val.strip() != actual_val:
+                if not actual_val or expected_val != actual_val:
                     raise BundleVerificationError(
                         "RELEASE_REF_MISMATCH",
                         f"Bundle {field_name} does not match trusted release map for {req_ref!r}",
@@ -492,16 +736,16 @@ def _resolve_bound_release_and_environment(
         allowed_refs = {
             anchor
             for anchor in (
-                verified.source_snapshot_sha256,
-                verified.chain_head_sha256,
-                verified.manifest_sha256,
+                source_snapshot_sha256,
+                chain_head_sha256,
+                manifest_sha256,
             )
             if anchor
         }
         default_ref = (
-            verified.source_snapshot_sha256
-            or verified.chain_head_sha256
-            or verified.manifest_sha256
+            source_snapshot_sha256
+            or chain_head_sha256
+            or manifest_sha256
         )
 
     if req_ref:
@@ -533,6 +777,34 @@ def _resolve_bound_release_and_environment(
     return resolved_ref, bound_env
 
 
+def _derive_resource_unique_id(
+    *,
+    scenario: str,
+    release_ref: str,
+    environment: str,
+    manifest_sha256: str,
+    chain_head_sha256: str,
+) -> str:
+    """Derive a deterministic Vanta uniqueId from scenario, release, env, and full bundle digests."""
+    identity_doc = json.dumps(
+        {
+            "scenario": scenario,
+            "release_ref": release_ref,
+            "environment": environment,
+            "manifest_sha256": manifest_sha256,
+            "chain_head_sha256": chain_head_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    identity_digest = hashlib.sha256(identity_doc).hexdigest()
+    scenario_slug = (
+        re.sub(r"[^A-Za-z0-9._-]+", "-", scenario).strip("-")[:48] or "bundle"
+    )
+    return f"qpb:{scenario_slug}:{identity_digest}"
+
+
 def build_vanta_custom_resource_payload(
     verified: VerifiedBundleSummary,
     *,
@@ -542,6 +814,9 @@ def build_vanta_custom_resource_payload(
     trusted_release_map: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Map a verified QuorumProof bundle summary into Vanta Custom Resource PUT schema."""
+    _validate_verdict_consistency(
+        verified.verdict, verified.bundle_verdict, verified.signature_verified
+    )
     if (
         type(verified.llm_calls_in_verdict_path) is not int
         or verified.llm_calls_in_verdict_path < 0
@@ -549,6 +824,19 @@ def build_vanta_custom_resource_payload(
         raise BundleVerificationError(
             "LLM_CALL_COUNT_INVALID",
             "llm_calls_in_verdict_path must be a nonnegative integer",
+        )
+    if (
+        type(verified.total_checks) is not int
+        or type(verified.matched_checks) is not int
+        or type(verified.drift_checks) is not int
+        or verified.total_checks < 0
+        or verified.matched_checks < 0
+        or verified.drift_checks < 0
+        or verified.matched_checks + verified.drift_checks != verified.total_checks
+    ):
+        raise BundleVerificationError(
+            "EVIDENCE_COUNT_MISMATCH",
+            "Verified summary check counts are invalid or inconsistent",
         )
 
     resolved_release_ref, resolved_environment = _resolve_bound_release_and_environment(
@@ -558,23 +846,32 @@ def build_vanta_custom_resource_payload(
         trusted_release_map=trusted_release_map,
     )
 
+    normalized_source_snapshot = (
+        "" if verified.source_snapshot_sha256 in ("", None) else verified.source_snapshot_sha256
+    )
+
     zero_llm_calls = verified.llm_calls_in_verdict_path == 0
     release_approved = (
         verified.verdict == "PASS_READY_FOR_RELEASE"
+        and verified.bundle_verdict == "PASS_READY_FOR_RELEASE"
         and verified.signature_verified is True
+        and verified.total_checks > 0
+        and verified.matched_checks == verified.total_checks
         and verified.drift_checks == 0
+        and len(verified.failed_record_ids) == 0
         and zero_llm_calls
     )
     pcaob_compliant = release_approved and zero_llm_calls
     sox_compliant = release_approved and zero_llm_calls
     soc2_compliant = release_approved and zero_llm_calls
 
-    short_head = (
-        verified.chain_head_sha256[:16]
-        if verified.chain_head_sha256
-        else verified.manifest_sha256[:16]
+    unique_id = _derive_resource_unique_id(
+        scenario=verified.scenario,
+        release_ref=resolved_release_ref,
+        environment=resolved_environment,
+        manifest_sha256=verified.manifest_sha256,
+        chain_head_sha256=verified.chain_head_sha256,
     )
-    unique_id = f"qpb:{verified.scenario}:{short_head}"
     display_name = (
         f"QuorumProof Release Gate ({verified.scenario} @ {resolved_release_ref[:16]}) "
         f"[{verified.verdict}]"
@@ -590,7 +887,7 @@ def build_vanta_custom_resource_payload(
             "signatureVerified": verified.signature_verified is True,
             "bundleManifestSha256": verified.manifest_sha256,
             "chainHeadSha256": verified.chain_head_sha256,
-            "sourceSnapshotSha256": verified.source_snapshot_sha256,
+            "sourceSnapshotSha256": normalized_source_snapshot,
             "scenario": verified.scenario,
             "environment": resolved_environment,
             "releaseRef": resolved_release_ref,
@@ -617,6 +914,8 @@ HttpTransport = Callable[[urllib.request.Request, float], tuple[int, bytes]]
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail-closed redirect handler that prevents credentials/evidence from leaving Vanta."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
 
     def redirect_request(
         self,

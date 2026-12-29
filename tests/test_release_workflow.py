@@ -1,0 +1,595 @@
+"""Offline regression tests for release/CI workflows, composite action, and README docs."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+PINNED_ACTION_RE = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+BASH_BIN = shutil.which("bash")
+
+
+def _load_validator():
+    spec = importlib.util.spec_from_file_location(
+        "qp_release_validate_mcp_manifests",
+        ROOT / "scripts" / "validate_mcp_manifests.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _find_step(steps: list[dict[str, Any]], *, name: str | None = None, step_id: str | None = None) -> tuple[int, dict[str, Any]]:
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        if name is not None and step.get("name") == name:
+            return idx, step
+        if step_id is not None and step.get("id") == step_id:
+            return idx, step
+    raise AssertionError(f"Step not found (name={name!r}, id={step_id!r})")
+
+
+def _make_executable(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class TestPublishMcpRegistryWorkflow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.validator = _load_validator()
+        cls.workflow_path = ROOT / ".github" / "workflows" / "publish-mcp-registry.yml"
+        cls.workflow = cls.validator.parse_yaml_safe(cls.workflow_path.read_text(encoding="utf-8"))
+        cls.val_steps = cls.workflow["jobs"]["validate"]["steps"]
+        cls.pub_steps = cls.workflow["jobs"]["publish"]["steps"]
+        _, sync_step = _find_step(cls.val_steps, name="Sync server.json version from Git tag")
+        cls.sync_script = sync_step["run"]
+
+    def _run_sync_step(
+        self,
+        *,
+        git_ref: str,
+        pyproject_version: str,
+        oci_identifier: str | None = "ghcr.io/quorum-proof/quorumproof-verify:0.1.0",
+        include_oci: bool = True,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:
+        if BASH_BIN is None:
+            self.skipTest("bash not available on this platform")
+        if sys.version_info < (3, 11):
+            self.skipTest("publish-mcp-registry.yml runs on Python 3.12 with stdlib tomllib")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Put a python3 shim first on PATH pointing to current Python (3.11+ with tomllib).
+            shim_dir = work / "_bin"
+            shim_dir.mkdir()
+            _make_executable(
+                shim_dir / "python3",
+                f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
+            )
+
+            pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+            patched_pyproject = re.sub(
+                r'(?m)^version = "[^"]+"$',
+                f'version = "{pyproject_version}"',
+                pyproject_text,
+                count=1,
+            )
+            (work / "pyproject.toml").write_text(patched_pyproject, encoding="utf-8")
+
+            server_doc = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+            if include_oci:
+                for pkg in server_doc["packages"]:
+                    if pkg.get("registryType") == "oci":
+                        pkg["identifier"] = oci_identifier
+            else:
+                server_doc["packages"] = [
+                    pkg for pkg in server_doc["packages"] if pkg.get("registryType") != "oci"
+                ]
+            orig_server_text = json.dumps(server_doc, indent=2) + "\n"
+            server_path = work / "server.json"
+            server_path.write_text(orig_server_text, encoding="utf-8")
+
+            env = {
+                "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "GITHUB_REF": git_ref,
+            }
+            proc = subprocess.run(
+                [BASH_BIN, "-c", self.sync_script],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            after_text = server_path.read_text(encoding="utf-8")
+            after_doc = json.loads(after_text)
+            if proc.returncode == 0 and include_oci:
+                # Re-run the repository's manifest validator on the final generated server.json.
+                self.validator.validate_official_server_json(server_path, expect_packages=True)
+            return proc, after_doc, orig_server_text
+
+    def test_workflow_permissions_pinning_and_final_manifest_validation_order(self) -> None:
+        self.validator.validate_oidc_workflow(self.workflow_path)
+
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.workflow["jobs"]["validate"]["permissions"], {"contents": "read"})
+        self.assertEqual(
+            self.workflow["jobs"]["publish"]["permissions"],
+            {"contents": "read", "id-token": "write"},
+        )
+
+        sync_idx, sync_step = _find_step(self.val_steps, name="Sync server.json version from Git tag")
+        local_val_idx, local_val_step = _find_step(self.val_steps, name="Run local manifest validation")
+        pub_val_idx, pub_val_step = _find_step(self.val_steps, name="Validate server.json with mcp-publisher")
+        upload_idx, upload_step = _find_step(self.val_steps, name="Upload validated server.json artifact")
+        _, download_step = _find_step(self.pub_steps, name="Download validated server.json artifact")
+
+        self.assertLess(sync_idx, local_val_idx, "Sync must run before scripts/validate_mcp_manifests.py")
+        self.assertLess(local_val_idx, upload_idx, "Local validator must run before artifact upload")
+        self.assertLess(sync_idx, pub_val_idx, "Sync must run before mcp-publisher validate")
+        self.assertLess(pub_val_idx, upload_idx, "mcp-publisher validate must run before artifact upload")
+
+        # Both validators and upload must be unconditional and fail-closed.
+        self.assertEqual(sync_step.get("if"), "startsWith(github.ref, 'refs/tags/v')")
+        for step in (local_val_step, pub_val_step, upload_step, download_step):
+            self.assertNotIn("if", step)
+            self.assertNotEqual(step.get("continue-on-error"), True)
+
+        self.assertIn("python3 -I scripts/validate_mcp_manifests.py", local_val_step["run"])
+        self.assertIn("./mcp-publisher validate server.json", pub_val_step["run"])
+        self.assertEqual(upload_step["with"]["name"], "validated-server-json")
+        self.assertEqual(upload_step["with"]["path"], "server.json")
+        self.assertEqual(upload_step["with"]["if-no-files-found"], "error")
+        self.assertEqual(download_step["with"]["name"], "validated-server-json")
+        self.assertEqual(download_step["with"]["path"], "validated-manifest")
+
+    def test_sync_accepts_matching_tag_and_rejects_mismatched_or_invalid_tags(self) -> None:
+        proc, doc, _ = self._run_sync_step(
+            git_ref="refs/tags/v0.1.0",
+            pyproject_version="0.1.0",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(doc["version"], "0.1.0")
+        self.assertEqual(doc["packages"][0]["version"], "0.1.0")
+        self.assertEqual(doc["packages"][1]["identifier"], "ghcr.io/quorum-proof/quorumproof-verify:0.1.0")
+
+        proc_rc, doc_rc, _ = self._run_sync_step(
+            git_ref="refs/tags/v1.2.3-rc.1",
+            pyproject_version="1.2.3-rc.1",
+        )
+        self.assertEqual(proc_rc.returncode, 0, proc_rc.stderr)
+        self.assertEqual(doc_rc["version"], "1.2.3-rc.1")
+        self.assertEqual(doc_rc["packages"][0]["version"], "1.2.3-rc.1")
+        self.assertEqual(doc_rc["packages"][1]["identifier"], "ghcr.io/quorum-proof/quorumproof-verify:1.2.3-rc.1")
+
+        # Tag version mismatch against pyproject.toml must fail closed without mutating server.json.
+        proc_mismatch, doc_mismatch, orig_text = self._run_sync_step(
+            git_ref="refs/tags/v9.9.9",
+            pyproject_version="0.1.0",
+        )
+        self.assertNotEqual(proc_mismatch.returncode, 0)
+        self.assertIn("does not match pyproject.toml", proc_mismatch.stderr)
+        self.assertEqual(json.dumps(doc_mismatch, indent=2) + "\n", orig_text)
+
+        # Invalid refs / non-SemVer tags must fail closed.
+        for bad_ref in (
+            "refs/tags/v",
+            "refs/tags/v1.2",
+            "refs/tags/v01.0.0",
+            "refs/tags/v1.2.3/extra",
+            "refs/tags/1.2.3",
+            "refs/heads/main",
+        ):
+            proc_bad, doc_bad, orig_bad = self._run_sync_step(
+                git_ref=bad_ref,
+                pyproject_version="1.2.3",
+            )
+            self.assertNotEqual(proc_bad.returncode, 0, f"Expected failure for ref {bad_ref!r}")
+            self.assertEqual(json.dumps(doc_bad, indent=2) + "\n", orig_bad)
+
+        # Build metadata '+' is valid SemVer but invalid as an OCI tag.
+        proc_plus, doc_plus, orig_plus = self._run_sync_step(
+            git_ref="refs/tags/v1.2.3+build.7",
+            pyproject_version="1.2.3+build.7",
+        )
+        self.assertNotEqual(proc_plus.returncode, 0)
+        self.assertIn("not a valid OCI tag", proc_plus.stderr)
+        self.assertEqual(json.dumps(doc_plus, indent=2) + "\n", orig_plus)
+
+    def test_oci_reference_parsing_preserves_ports_tags_untagged_and_rejects_digests_and_malformed(self) -> None:
+        valid_cases = [
+            (
+                "ghcr.io/quorum-proof/quorumproof-verify:0.1.0",
+                "ghcr.io/quorum-proof/quorumproof-verify:1.2.3",
+            ),
+            (
+                "registry.example:5000/team/image:0.1.0",
+                "registry.example:5000/team/image:1.2.3",
+            ),
+            (
+                "registry.example:5000/team/image",
+                "registry.example:5000/team/image:1.2.3",
+            ),
+            (
+                "localhost:5000/team/image",
+                "localhost:5000/team/image:1.2.3",
+            ),
+            (
+                "ghcr.io/quorum-proof/quorumproof-verify",
+                "ghcr.io/quorum-proof/quorumproof-verify:1.2.3",
+            ),
+            (
+                "[::1]:5000/team/image:0.1.0",
+                "[::1]:5000/team/image:1.2.3",
+            ),
+            (
+                "[::1]:5000/team/image",
+                "[::1]:5000/team/image:1.2.3",
+            ),
+            (
+                "127.0.0.1:5000/team/sub_pkg.1/my--image",
+                "127.0.0.1:5000/team/sub_pkg.1/my--image:1.2.3",
+            ),
+        ]
+        for raw_id, expected_id in valid_cases:
+            with self.subTest(oci_identifier=raw_id):
+                proc, doc, _ = self._run_sync_step(
+                    git_ref="refs/tags/v1.2.3",
+                    pyproject_version="1.2.3",
+                    oci_identifier=raw_id,
+                )
+                self.assertEqual(proc.returncode, 0, f"{raw_id!r} failed: {proc.stderr}")
+                oci_pkg = next(p for p in doc["packages"] if p.get("registryType") == "oci")
+                self.assertEqual(oci_pkg["identifier"], expected_id)
+
+        digest = "a" * 64
+        rejected_cases = [
+            # Digest-qualified references must be rejected (never corrupted to @sha256:1.2.3).
+            f"ghcr.io/quorum-proof/quorumproof-verify@sha256:{digest}",
+            f"registry.example:5000/team/image@sha256:{digest}",
+            f"ghcr.io/quorum-proof/quorumproof-verify:0.1.0@sha256:{digest}",
+            f"registry.example:5000/team/image:0.1.0@sha256:{digest}",
+            # Malformed references.
+            "",
+            "   ",
+            "ghcr.io/quorum-proof/quorumproof-verify:",
+            "registry.example:5000/team/image:",
+            "registry.example:abc/team/image",
+            "registry.example:0/team/image",
+            "registry.example:05000/team/image",
+            "registry.example:99999/team/image",
+            "registry.example:5000:6000/team/image",
+            "registry.example:5000/bad:seg/image",
+            "ghcr.io/quorum-proof/quorumproof-verify:0.1.0:extra",
+            "ghcr.io/Quorum-Proof/quorumproof-verify:0.1.0",
+            "ghcr.io//team/image:0.1.0",
+            "ghcr.io/team/image@sha256:not-a-valid-digest",
+        ]
+        for bad_id in rejected_cases:
+            with self.subTest(rejected_oci_identifier=bad_id):
+                proc, doc, orig_text = self._run_sync_step(
+                    git_ref="refs/tags/v1.2.3",
+                    pyproject_version="1.2.3",
+                    oci_identifier=bad_id,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_id!r}")
+                self.assertEqual(json.dumps(doc, indent=2) + "\n", orig_text)
+
+
+class TestCompositeActionAndCiWorkflow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.validator = _load_validator()
+        cls.action_path = ROOT / "action.yml"
+        cls.action = cls.validator.parse_yaml_safe(cls.action_path.read_text(encoding="utf-8"))
+        cls.ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+        cls.ci = cls.validator.parse_yaml_safe(cls.ci_path.read_text(encoding="utf-8"))
+
+    def test_action_yml_valid_and_honest_about_offline_vs_install(self) -> None:
+        self.validator.validate_action_yml(self.action_path)
+        desc = self.action["description"].lower()
+        self.assertIn("skip-install", desc)
+        self.assertIn("network", desc)
+        self.assertNotIn("completely offline", desc)
+        self.assertIn("skip-install", self.action["inputs"])
+        skip_desc = self.action["inputs"]["skip-install"]["description"]
+        self.assertIn("python3 -I", skip_desc)
+        self.assertIn("Windows", skip_desc)
+        self.assertIn("allow-unsigned", self.action["inputs"])
+        self.assertEqual(self.action["inputs"]["allow-unsigned"]["default"], "false")
+        _, verify_step = _find_step(self.action["runs"]["steps"], step_id="verify")
+        self.assertEqual(verify_step["env"].get("QP_ALLOW_UNSIGNED"), "${{ inputs.allow-unsigned }}")
+
+    def test_action_install_step_resolves_windows_and_posix_venv_interpreters(self) -> None:
+        if BASH_BIN is None:
+            self.skipTest("bash not available on this platform")
+        _, install_step = _find_step(self.action["runs"]["steps"], step_id="install")
+        install_script = install_step["run"]
+
+        # 1. Windows runner: invokes `python -I -m venv`, uses Scripts/python.exe for pip and python_bin output.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            pip_log = root / "win_pip.log"
+            gh_out = root / "win.out"
+            gh_out.write_text("", encoding="utf-8")
+            action_dir = root / "action_src"
+            action_dir.mkdir()
+            runner_temp = root / "temp"
+            runner_temp.mkdir()
+
+            _make_executable(
+                fake_bin / "python3",
+                '#!/usr/bin/env bash\necho "UNEXPECTED python3 ON WINDOWS" >&2\nexit 99\n',
+            )
+            _make_executable(
+                fake_bin / "python",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then
+  venv_dir="$4"
+  mkdir -p "${{venv_dir}}/Scripts"
+  cat > "${{venv_dir}}/Scripts/python.exe" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\\n' "$*" > "{pip_log}"
+EOF
+  chmod +x "${{venv_dir}}/Scripts/python.exe"
+  exit 0
+fi
+echo "Unexpected python args: $*" >&2
+exit 98
+""",
+            )
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "RUNNER_OS": "Windows",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_ACTION_PATH": str(action_dir),
+                "GITHUB_OUTPUT": str(gh_out),
+                "QP_PACKAGE_SOURCE": "",
+            }
+            proc = subprocess.run(
+                [BASH_BIN, "-c", install_script],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_lines = gh_out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(out_lines), 1)
+            self.assertTrue(out_lines[0].startswith("python_bin="))
+            self.assertTrue(out_lines[0].endswith("/Scripts/python.exe"), out_lines[0])
+            pip_args = pip_log.read_text(encoding="utf-8").strip()
+            self.assertIn("-I -m pip install", pip_args)
+            self.assertIn(f"{action_dir}[cryptography]", pip_args)
+
+        # 2. Linux runner: invokes `python3 -I -m venv`, uses bin/python for pip and python_bin output.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            pip_log = root / "posix_pip.log"
+            gh_out = root / "posix.out"
+            gh_out.write_text("", encoding="utf-8")
+            action_dir = root / "action_src"
+            action_dir.mkdir()
+            runner_temp = root / "temp"
+            runner_temp.mkdir()
+
+            _make_executable(
+                fake_bin / "python",
+                '#!/usr/bin/env bash\necho "UNEXPECTED python ON LINUX" >&2\nexit 99\n',
+            )
+            _make_executable(
+                fake_bin / "python3",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then
+  venv_dir="$4"
+  mkdir -p "${{venv_dir}}/bin"
+  cat > "${{venv_dir}}/bin/python" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\\n' "$*" > "{pip_log}"
+EOF
+  chmod +x "${{venv_dir}}/bin/python"
+  exit 0
+fi
+echo "Unexpected python3 args: $*" >&2
+exit 98
+""",
+            )
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "RUNNER_OS": "Linux",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_ACTION_PATH": str(action_dir),
+                "GITHUB_OUTPUT": str(gh_out),
+                "QP_PACKAGE_SOURCE": "",
+            }
+            proc = subprocess.run(
+                [BASH_BIN, "-c", install_script],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_lines = gh_out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(out_lines), 1)
+            self.assertTrue(out_lines[0].endswith("/bin/python"), out_lines[0])
+            pip_args = pip_log.read_text(encoding="utf-8").strip()
+            self.assertIn("-I -m pip install", pip_args)
+
+    def test_action_verify_step_windows_skip_install_and_no_crlf_pollution(self) -> None:
+        if BASH_BIN is None:
+            self.skipTest("bash not available on this platform")
+        _, verify_step = _find_step(self.action["runs"]["steps"], step_id="verify")
+        verify_script = verify_step["run"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            action_dir = root / "action_src"
+            (action_dir / "scripts").mkdir(parents=True)
+            runner_temp = root / "temp"
+            runner_temp.mkdir()
+            bundle_rel = root / "workspace" / "bundle"
+            bundle_rel.mkdir(parents=True)
+            pubkey_rel = root / "workspace" / "key.pem"
+            pubkey_rel.write_text("dummy\n", encoding="utf-8")
+            capture_path = root / "captured.json"
+
+            _make_executable(
+                fake_bin / "python3",
+                '#!/usr/bin/env bash\necho "UNEXPECTED python3 ON WINDOWS SKIP-INSTALL" >&2\nexit 99\n',
+            )
+            _make_executable(
+                fake_bin / "python",
+                f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
+            )
+            (action_dir / "scripts" / "run_verify.py").write_text(
+                f"""import json, os, pathlib
+pathlib.Path({str(capture_path)!r}).write_text(
+    json.dumps({{
+        "bundle_dir": os.environ.get("QP_BUNDLE_DIR"),
+        "pubkey": os.environ.get("QP_PUBKEY"),
+        "cwd": os.getcwd(),
+    }}),
+    encoding="utf-8",
+)
+""",
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "RUNNER_OS": "Windows",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_ACTION_PATH": str(action_dir),
+                "QP_BUNDLE_DIR": "bundle",
+                "QP_PUBKEY": "key.pem",
+                "QP_ALLOW_LEGACY_SIG": "false",
+                "QP_FAIL_ON_HOLD": "true",
+                "QP_PYTHON_BIN": "",
+            }
+            proc = subprocess.run(
+                [BASH_BIN, "-c", verify_script],
+                cwd=str(root / "workspace"),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            captured = json.loads(capture_path.read_text(encoding="utf-8"))
+            self.assertEqual(captured["bundle_dir"], str(bundle_rel.resolve()))
+            self.assertEqual(captured["pubkey"], str(pubkey_rel.resolve()))
+            self.assertNotIn("\r", captured["bundle_dir"])
+            self.assertNotIn("\r", captured["pubkey"])
+            self.assertEqual(Path(captured["cwd"]).resolve(), runner_temp.resolve())
+
+            # Tilde paths must remain unprefixed by workspace CWD so run_verify.py handles expanduser().
+            env_tilde = dict(env)
+            env_tilde["QP_BUNDLE_DIR"] = "~/bundle"
+            env_tilde["QP_PUBKEY"] = "~/key.pem"
+            proc_tilde = subprocess.run(
+                [BASH_BIN, "-c", verify_script],
+                cwd=str(root / "workspace"),
+                env=env_tilde,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_tilde.returncode, 0, proc_tilde.stderr)
+            captured_tilde = json.loads(capture_path.read_text(encoding="utf-8"))
+            self.assertEqual(captured_tilde["bundle_dir"], "~/bundle")
+            self.assertEqual(captured_tilde["pubkey"], "~/key.pem")
+
+    def test_ci_yml_permissions_pinning_windows_self_test_and_hold_blocking(self) -> None:
+        self.assertEqual(self.ci.get("permissions"), {"contents": "read"})
+
+        # All external actions in ci.yml must remain 40-char SHA pinned.
+        uses_refs = self.validator._collect_uses_refs(self.ci["jobs"])
+        external_refs = [ref for ref in uses_refs if not ref.startswith("./")]
+        self.assertTrue(external_refs)
+        for ref in external_refs:
+            self.assertRegex(ref, PINNED_ACTION_RE, f"Unpinned CI action reference: {ref!r}")
+
+        # Preserve required test matrix (including 3.12) and windows pytest matrix.
+        self.assertIn("3.12", self.ci["jobs"]["test"]["strategy"]["matrix"]["python-version"])
+        self.assertEqual(self.ci["jobs"]["windows"]["runs-on"], "windows-latest")
+
+        # Composite action self-test runs on both Ubuntu and Windows.
+        self_test = self.ci["jobs"]["action-self-test"]
+        self.assertEqual(self_test["runs-on"], "${{ matrix.os }}")
+        os_matrix = self_test["strategy"]["matrix"]["os"]
+        self.assertIn("ubuntu-latest", os_matrix)
+        self.assertIn("windows-latest", os_matrix)
+
+        steps = self_test["steps"]
+        _, hold_allow = _find_step(steps, step_id="verify-hold")
+        self.assertEqual(hold_allow["with"]["fail-on-hold"], "false")
+
+        _, hold_block = _find_step(steps, step_id="verify-hold-block")
+        self.assertEqual(hold_block["with"]["fail-on-hold"], "true")
+        self.assertEqual(hold_block["with"]["bundle-dir"], "tests/fixtures/action/hold_bundle")
+        self.assertIs(hold_block.get("continue-on-error"), True)
+
+        _, assert_step = _find_step(steps, name="Assert composite action outputs")
+        self.assertEqual(assert_step.get("shell"), "bash")
+        assert_env = assert_step["env"]
+        self.assertEqual(assert_env["HOLD_BLOCK_OUTCOME"], "${{ steps.verify-hold-block.outcome }}")
+        self.assertEqual(assert_env["HOLD_BLOCK_ACTION_RC"], "${{ steps.verify-hold-block.outputs.action_exit_code }}")
+        self.assertEqual(assert_env["HOLD_BLOCK_VERIFIER_RC"], "${{ steps.verify-hold-block.outputs.verifier_exit_code }}")
+        assert_run = assert_step["run"]
+        self.assertIn('test "${HOLD_BLOCK_OUTCOME}" = "failure"', assert_run)
+        self.assertIn('test "${HOLD_BLOCK_ACTION_RC}" = "2"', assert_run)
+        self.assertIn('test "${HOLD_BLOCK_VERIFIER_RC}" = "0"', assert_run)
+        self.assertIn('test "${HOLD_BLOCK_EXIT_RC}" = "2"', assert_run)
+
+        # Pre-install step must also run under bash for cross-platform matrix compatibility.
+        _, preinstall_step = _find_step(steps, name="Pre-install for skip-install verification")
+        self.assertEqual(preinstall_step.get("shell"), "bash")
+
+
+class TestReadmeActionOfflineDocs(unittest.TestCase):
+    def test_readme_distinguishes_offline_verification_from_install_and_documents_skip_install(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("mcp-name: io.github.Quorum-Proof/quorumproof-verify", readme)
+        self.assertIn("skip-install: 'true'", readme)
+        self.assertIn("python3 -I", readme)
+        self.assertIn("cryptography", readme)
+        self.assertIn("actions/setup-python", readme)
+        self.assertIn("Network note:", readme)
+        # Keep compatibility with test_packaging_and_manifests.py install-source invariant.
+        bare = [
+            line.strip()
+            for line in readme.splitlines()
+            if "pip install" in line
+            and "quorumproof-verify" in line
+            and "github.com/Quorum-Proof/quorumproof-verify" not in line
+        ]
+        self.assertEqual(bare, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

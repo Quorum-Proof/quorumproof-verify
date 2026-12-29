@@ -135,7 +135,11 @@ docker run -i --rm --network=none --read-only --cap-drop=ALL \
 
 ## 5. GitHub Action (PCAOB AS 2201 / SOX 404 ITGC Release Gate)
 
-Verify signed evidence bundles offline in any CI pipeline and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`:
+Run offline SHA-256 and Ed25519 evidence bundle verification in CI (Linux, macOS, and Windows runners) and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`.
+
+**Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which can require network access unless Python and wheels are cached or supplied via `package-source`.
+
+Standard CI usage:
 
 ```yaml
 # Pin to the reviewed 40-character immutable release commit SHA alongside its version label:
@@ -146,9 +150,22 @@ Verify signed evidence bundles offline in any CI pipeline and attach a Markdown 
     fail-on-hold: 'true'
 ```
 
+Disconnected / air-gapped runner usage (zero network access during the job):
+
+Preinstall `quorumproof-verify` and `cryptography` into the runner environment visible to isolated `python3 -I` (or `python -I` on Windows) during runner image build (for example from a local wheelhouse or `python3 -I -m pip install "quorumproof-verify[cryptography] @ git+https://github.com/Quorum-Proof/quorumproof-verify.git"`), then set `skip-install: 'true'`:
+
+```yaml
+- uses: Quorum-Proof/quorumproof-verify@b72209bbf934eb25308000aa7ee25ca2d9f0ba11 # v1
+  with:
+    bundle-dir: ./release-evidence
+    pubkey: ./keys/release-signer-ed25519.pem
+    fail-on-hold: 'true'
+    skip-install: 'true'
+```
+
 Pin `uses:` to a reviewed 40-character release commit SHA (with the release version such as `# v1` as a comment) rather than a mutable tag alone.
 
-Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, `action_exit_code`, `verifier_exit_code`, and `exit_code`. When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle reports `verifier_exit_code=0` and blocks the release step with `action_exit_code=2` (`exit_code=2`); any tamper or invalid signature fails closed with exit code `3`.
+Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, `action_exit_code`, `verifier_exit_code`, and `exit_code`. By default (`allow-unsigned: 'false'`), a trusted `pubkey` and verified Ed25519 signature are required to pass; unsigned bundles fail closed with exit code `3` unless `allow-unsigned: 'true'` is explicitly set for integrity-only checks (`INTEGRITY_OK_UNSIGNED`). When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle reports `verifier_exit_code=0` and blocks the release step with `action_exit_code=2` (`exit_code=2`); any tamper or invalid signature fails closed with exit code `3`.
 
 ## 6. Vanta Private Integration `.qpb` Evidence Adapter
 

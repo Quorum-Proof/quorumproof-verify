@@ -41,6 +41,148 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Sync server.json version from Git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          python3 -I - "${GITHUB_REF}" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          SEMVER_RE = re.compile(
+              r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+              r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+              r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+          OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+          OCI_PATH_SEG_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
+          OCI_DIGEST_RE = re.compile(r"^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[0-9a-fA-F]{32,}$")
+          HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+          IPV6_HOST_RE = re.compile(r"^\[[0-9a-fA-F:]+\]$")
+          PORT_RE = re.compile(r"^[1-9][0-9]*$")
+
+          def _validate_registry(registry: str) -> None:
+              if not registry:
+                  raise ValueError("OCI registry component is empty")
+              host = registry
+              port_str = None
+              if registry.startswith("["):
+                  end_bracket = registry.find("]")
+                  if end_bracket < 0:
+                      raise ValueError(f"Malformed IPv6 OCI registry: {registry!r}")
+                  host = registry[: end_bracket + 1]
+                  rem = registry[end_bracket + 1 :]
+                  if rem:
+                      if not rem.startswith(":"):
+                          raise ValueError(f"Malformed OCI registry port: {registry!r}")
+                      port_str = rem[1:]
+                  if not IPV6_HOST_RE.fullmatch(host):
+                      raise ValueError(f"Invalid IPv6 OCI registry host: {registry!r}")
+              else:
+                  if registry.count(":") > 1:
+                      raise ValueError(f"Malformed OCI registry with multiple colons: {registry!r}")
+                  if ":" in registry:
+                      host, port_str = registry.split(":", 1)
+                  if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+                      raise ValueError(f"Invalid OCI registry host: {registry!r}")
+                  if not all(HOST_LABEL_RE.fullmatch(lbl) for lbl in host.split(".")):
+                      raise ValueError(f"Invalid OCI registry host label: {registry!r}")
+              if port_str is not None:
+                  if not PORT_RE.fullmatch(port_str) or not (1 <= int(port_str) <= 65535):
+                      raise ValueError(f"Invalid OCI registry port: {registry!r}")
+
+          def parse_oci_reference(ref: str) -> tuple[str, str | None, str | None]:
+              if not isinstance(ref, str) or not ref or any(ch.isspace() or ord(ch) < 32 for ch in ref):
+                  raise ValueError(f"Invalid OCI reference: {ref!r}")
+              if ref.count("@") > 1:
+                  raise ValueError(f"OCI reference contains multiple '@' separators: {ref!r}")
+              digest = None
+              name_and_tag = ref
+              if "@" in ref:
+                  name_and_tag, digest = ref.split("@", 1)
+                  if not OCI_DIGEST_RE.fullmatch(digest):
+                      raise ValueError(f"Invalid OCI digest in reference: {ref!r}")
+              if not name_and_tag or name_and_tag.startswith("/") or name_and_tag.endswith("/") or "//" in name_and_tag:
+                  raise ValueError(f"Invalid OCI repository path: {ref!r}")
+
+              slash_idx = name_and_tag.rfind("/")
+              prefix = name_and_tag[: slash_idx + 1] if slash_idx >= 0 else ""
+              last_seg = name_and_tag[slash_idx + 1 :] if slash_idx >= 0 else name_and_tag
+
+              tag = None
+              if ":" in last_seg:
+                  if last_seg.count(":") > 1:
+                      raise ValueError(f"Malformed OCI tag separator in reference: {ref!r}")
+                  last_name, tag = last_seg.split(":", 1)
+                  if not last_name or not tag or not OCI_TAG_RE.fullmatch(tag):
+                      raise ValueError(f"Invalid OCI tag in reference: {ref!r}")
+                  repository = prefix + last_name
+              else:
+                  repository = name_and_tag
+
+              parts = repository.split("/")
+              if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+                  _validate_registry(parts[0])
+                  path_parts = parts[1:]
+              else:
+                  path_parts = parts
+              if not path_parts or not all(OCI_PATH_SEG_RE.fullmatch(seg) for seg in path_parts):
+                  raise ValueError(f"Invalid OCI repository name segment in reference: {ref!r}")
+              return repository, tag, digest
+
+          def rewrite_oci_identifier(ref: str, new_tag: str) -> str:
+              repository, _tag, digest = parse_oci_reference(ref)
+              if digest is not None:
+                  raise ValueError(
+                      f"Refusing to rewrite digest-qualified OCI reference {ref!r} from Git tag; update digest explicitly"
+                  )
+              if not OCI_TAG_RE.fullmatch(new_tag):
+                  raise ValueError(f"Release version {new_tag!r} is not a valid OCI tag")
+              return f"{repository}:{new_tag}"
+
+          git_ref = sys.argv[1]
+          if not git_ref.startswith("refs/tags/v"):
+              raise ValueError(f"Expected Git tag ref starting with 'refs/tags/v', got {git_ref!r}")
+          ver = git_ref.removeprefix("refs/tags/v")
+          if not SEMVER_RE.fullmatch(ver):
+              raise ValueError(f"Git tag version {ver!r} from {git_ref!r} is not valid SemVer")
+
+          pyproject_path = pathlib.Path("pyproject.toml")
+          pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+          project = pyproject.get("project")
+          if not isinstance(project, dict) or not isinstance(project.get("version"), str):
+              raise ValueError("pyproject.toml is missing string [project].version")
+          pkg_ver = project["version"]
+          if not SEMVER_RE.fullmatch(pkg_ver):
+              raise ValueError(f"pyproject.toml [project].version {pkg_ver!r} is not valid SemVer")
+          if ver != pkg_ver:
+              raise ValueError(
+                  f"Git tag version {ver!r} does not match pyproject.toml [project].version {pkg_ver!r}"
+              )
+
+          path = pathlib.Path("server.json")
+          doc = json.loads(path.read_text(encoding="utf-8"))
+          if not isinstance(doc, dict):
+              raise ValueError("server.json root must be a JSON object")
+          doc["version"] = ver
+          packages = doc.get("packages", [])
+          if not isinstance(packages, list):
+              raise ValueError("server.json packages must be a list")
+          for pkg in packages:
+              if not isinstance(pkg, dict):
+                  raise ValueError("server.json package entry must be an object")
+              reg_type = pkg.get("registryType")
+              if reg_type == "pypi":
+                  pkg["version"] = ver
+              elif reg_type == "oci":
+                  pkg["identifier"] = rewrite_oci_identifier(pkg.get("identifier", ""), ver)
+          path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+          PY
+
       - name: Run local manifest validation
         run: |
           set -euo pipefail
@@ -78,26 +220,6 @@ jobs:
 
           tar -xzf "${archive}" mcp-publisher
           chmod +x ./mcp-publisher
-
-      - name: Sync server.json version from Git tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          python3 -I - "${VERSION}" <<'PY'
-          import json, pathlib, sys
-          ver = sys.argv[1]
-          path = pathlib.Path("server.json")
-          doc = json.loads(path.read_text(encoding="utf-8"))
-          doc["version"] = ver
-          for pkg in doc.get("packages", []):
-              if pkg.get("registryType") == "pypi":
-                  pkg["version"] = ver
-              elif pkg.get("registryType") == "oci" and ":" in pkg.get("identifier", ""):
-                  repo = pkg["identifier"].rsplit(":", 1)[0]
-                  pkg["identifier"] = f"{repo}:{ver}"
-          path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-          PY
 
       - name: Validate server.json with mcp-publisher
         run: |

@@ -24,11 +24,11 @@ PYTHONPATH=src python3 integrations/vanta-private/vanta_qpb_adapter.py \
   --dry-run
 ```
 
-By default, `releaseRef` and `environment` are derived directly from the verified bundle's authenticated evidence anchors (`source_snapshot_sha256` / `execution_mode`). To bind an external change ticket, Git commit SHA, or deployment environment name, supply a trusted `--release-map <release-map.json>` pinning the bundle's `manifest_sha256` or `chain_head_sha256` alongside `--release-ref` and `--environment`.
+By default, `releaseRef` and `environment` are derived directly from the verified bundle's authenticated evidence anchors (`release_ref` / validated `source_snapshot_sha256` / `chain_head_sha256` and explicit `environment` / `target_environment` before falling back to `execution_mode`). To bind an external change ticket, Git commit SHA, or deployment environment name, supply a trusted `--release-map <release-map.json>` pinning the bundle's `manifest_sha256` or `chain_head_sha256` alongside `--release-ref` and `--environment`.
 
 ### 2. Live Sync via Vanta Private Integration
 
-Create a Private Integration in Vanta Developer Console, register the schema in `custom_resource_schema.json`, create Custom Tests mapped to `PCAOB AS 2201 / SOX 404 ITGC` and `SOC 2 CC8.1`, and export your credentials as environment variables:
+Create a Private Integration in Vanta Developer Console, register the schema in `custom_resource_schema.json`, create Custom Tests mapped to `PCAOB AS 2201 / SOX 404 ITGC` and `SOC 2 CC8.1` (scoped to expected production `environment` and `releaseRef` from trusted deployment metadata with `releaseApproved == true`, `signatureVerified == true`, `totalChecks > 0`, `matchedChecks == totalChecks`, and `driftChecks == 0`), and export your credentials as environment variables:
 
 ```bash
 export VANTA_CLIENT_ID="..."

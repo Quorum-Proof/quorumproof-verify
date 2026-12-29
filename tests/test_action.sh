@@ -7,9 +7,46 @@ FIXTURES_DIR="${REPO_ROOT}/tests/fixtures/action"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
 export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+unset QP_BUNDLE_DIR QP_PUBKEY QP_ALLOW_LEGACY_SIG QP_ALLOW_UNSIGNED QP_FAIL_ON_HOLD
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
+
+assert_single_output() {
+  local file="$1"
+  local key="$2"
+  local expected="$3"
+  local count
+  count="$(grep -Ec "^${key}=" "${file}" || true)"
+  if [[ "${count}" -ne 1 ]]; then
+    echo "Expected exactly 1 '${key}=' line in ${file}, found ${count}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+  if ! grep -Fxq "${key}=${expected}" "${file}"; then
+    echo "Expected '${key}=${expected}' in ${file}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+}
+
+assert_single_output_regex() {
+  local file="$1"
+  local key="$2"
+  local pattern="$3"
+  local count
+  count="$(grep -Ec "^${key}=" "${file}" || true)"
+  if [[ "${count}" -ne 1 ]]; then
+    echo "Expected exactly 1 '${key}=' line in ${file}, found ${count}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+  if ! grep -Eq "^${key}=${pattern}$" "${file}"; then
+    echo "Expected '${key}' matching /${pattern}/ in ${file}" >&2
+    cat "${file}" >&2
+    exit 1
+  fi
+}
 
 echo "=== 0. Validate action.yml structure, SHA pinning, and EVERY run step ==="
 "${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
@@ -35,16 +72,17 @@ GITHUB_OUTPUT="${OUT_PASS}" GITHUB_STEP_SUMMARY="${SUM_PASS}" \
   QP_FAIL_ON_HOLD="true" \
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
 
-grep -qx 'verdict=PASS_READY_FOR_RELEASE' "${OUT_PASS}"
-grep -qx 'signature_verified=true' "${OUT_PASS}"
-grep -qx 'matched_count=8' "${OUT_PASS}"
-grep -qx 'drift_count=0' "${OUT_PASS}"
-grep -qx 'action_exit_code=0' "${OUT_PASS}"
-grep -qx 'verifier_exit_code=0' "${OUT_PASS}"
-grep -qx 'exit_code=0' "${OUT_PASS}"
-grep -Eq '^bundle_sha256=[0-9a-f]{64}$' "${OUT_PASS}"
-grep -q 'PASS_READY_FOR_RELEASE' "${SUM_PASS}"
-grep -q 'PCAOB AS 2201' "${SUM_PASS}"
+assert_single_output "${OUT_PASS}" "verdict" "PASS_READY_FOR_RELEASE"
+assert_single_output "${OUT_PASS}" "signature_verified" "true"
+assert_single_output "${OUT_PASS}" "matched_count" "8"
+assert_single_output "${OUT_PASS}" "drift_count" "0"
+assert_single_output "${OUT_PASS}" "action_exit_code" "0"
+assert_single_output "${OUT_PASS}" "verifier_exit_code" "0"
+assert_single_output "${OUT_PASS}" "exit_code" "0"
+assert_single_output_regex "${OUT_PASS}" "bundle_sha256" "[0-9a-f]{64}"
+assert_single_output_regex "${OUT_PASS}" "chain_head_sha256" "[0-9a-f]{64}"
+grep -Fq 'PASS_READY_FOR_RELEASE' "${SUM_PASS}"
+grep -Fq 'PCAOB AS 2201' "${SUM_PASS}"
 echo "PASS signed bundle check: OK"
 
 echo "=== 2a. Test HOLD signed bundle with fail-on-hold=false (expect exit 0, authentic HOLD) ==="
@@ -59,21 +97,23 @@ GITHUB_OUTPUT="${OUT_HOLD}" GITHUB_STEP_SUMMARY="${SUM_HOLD}" \
   QP_FAIL_ON_HOLD="false" \
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
 
-grep -qx 'verdict=HOLD_REGRESSION_DETECTED' "${OUT_HOLD}"
-grep -qx 'signature_verified=true' "${OUT_HOLD}"
-grep -qx 'matched_count=5' "${OUT_HOLD}"
-grep -qx 'drift_count=3' "${OUT_HOLD}"
-grep -qx 'action_exit_code=0' "${OUT_HOLD}"
-grep -qx 'verifier_exit_code=0' "${OUT_HOLD}"
-grep -qx 'exit_code=0' "${OUT_HOLD}"
-grep -q 'SO-5103' "${SUM_HOLD}"
+assert_single_output "${OUT_HOLD}" "verdict" "HOLD_REGRESSION_DETECTED"
+assert_single_output "${OUT_HOLD}" "signature_verified" "true"
+assert_single_output "${OUT_HOLD}" "matched_count" "5"
+assert_single_output "${OUT_HOLD}" "drift_count" "3"
+assert_single_output "${OUT_HOLD}" "action_exit_code" "0"
+assert_single_output "${OUT_HOLD}" "verifier_exit_code" "0"
+assert_single_output "${OUT_HOLD}" "exit_code" "0"
+grep -Fq 'SO-5103' "${SUM_HOLD}"
 echo "HOLD authenticated (fail-on-hold=false): OK"
 
 echo "=== 2b. Test HOLD signed bundle with fail-on-hold=true (expect exit 2 block and consistent outputs) ==="
 OUT_HOLD_BLOCK="${TMP_DIR}/hold_block.out"
+SUM_HOLD_BLOCK="${TMP_DIR}/hold_block.md"
 : > "${OUT_HOLD_BLOCK}"
+: > "${SUM_HOLD_BLOCK}"
 set +e
-GITHUB_OUTPUT="${OUT_HOLD_BLOCK}" GITHUB_STEP_SUMMARY="${TMP_DIR}/hold_block.md" \
+GITHUB_OUTPUT="${OUT_HOLD_BLOCK}" GITHUB_STEP_SUMMARY="${SUM_HOLD_BLOCK}" \
   QP_BUNDLE_DIR="${FIXTURES_DIR}/hold_bundle" \
   QP_PUBKEY="${FIXTURES_DIR}/demo-pub.pem" \
   QP_FAIL_ON_HOLD="true" \
@@ -84,23 +124,39 @@ if [[ "${HOLD_RC}" -ne 2 ]]; then
   echo "Expected exit 2 for HOLD with fail-on-hold=true, got ${HOLD_RC}" >&2
   exit 1
 fi
-grep -qx 'action_exit_code=2' "${OUT_HOLD_BLOCK}"
-grep -qx 'verifier_exit_code=0' "${OUT_HOLD_BLOCK}"
-grep -qx 'exit_code=2' "${OUT_HOLD_BLOCK}"
+assert_single_output "${OUT_HOLD_BLOCK}" "verdict" "HOLD_REGRESSION_DETECTED"
+assert_single_output "${OUT_HOLD_BLOCK}" "signature_verified" "true"
+assert_single_output "${OUT_HOLD_BLOCK}" "action_exit_code" "2"
+assert_single_output "${OUT_HOLD_BLOCK}" "verifier_exit_code" "0"
+assert_single_output "${OUT_HOLD_BLOCK}" "exit_code" "2"
 echo "HOLD release gate block (fail-on-hold=true, exit 2): OK"
 
 echo "=== 2c. Test invalid boolean QP_FAIL_ON_HOLD fails closed with exit 3 ==="
+OUT_BAD_BOOL="${TMP_DIR}/bad_bool.out"
+SUM_BAD_BOOL="${TMP_DIR}/bad_bool.summary.md"
+JSON_BAD_BOOL="${TMP_DIR}/bad_bool.json"
+: > "${OUT_BAD_BOOL}"
+: > "${SUM_BAD_BOOL}"
 set +e
-QP_BUNDLE_DIR="${FIXTURES_DIR}/hold_bundle" \
+GITHUB_OUTPUT="${OUT_BAD_BOOL}" GITHUB_STEP_SUMMARY="${SUM_BAD_BOOL}" \
+  QP_BUNDLE_DIR="${FIXTURES_DIR}/hold_bundle" \
   QP_PUBKEY="${FIXTURES_DIR}/demo-pub.pem" \
   QP_FAIL_ON_HOLD="treu" \
-  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py" >/dev/null
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py" > "${JSON_BAD_BOOL}"
 BAD_BOOL_RC=$?
 set -e
 if [[ "${BAD_BOOL_RC}" -ne 3 ]]; then
   echo "Expected exit 3 for invalid QP_FAIL_ON_HOLD, got ${BAD_BOOL_RC}" >&2
   exit 1
 fi
+assert_single_output "${OUT_BAD_BOOL}" "verdict" "TAMPER_OR_INVALID"
+assert_single_output "${OUT_BAD_BOOL}" "signature_verified" "false"
+assert_single_output "${OUT_BAD_BOOL}" "action_exit_code" "3"
+assert_single_output "${OUT_BAD_BOOL}" "verifier_exit_code" "3"
+assert_single_output "${OUT_BAD_BOOL}" "exit_code" "3"
+grep -Fq 'INVALID_BOOLEAN_INPUT' "${SUM_BAD_BOOL}"
+grep -Fq 'QP_FAIL_ON_HOLD' "${SUM_BAD_BOOL}"
+grep -Fq '"error": "INVALID_BOOLEAN_INPUT"' "${JSON_BAD_BOOL}"
 echo "Invalid boolean QP_FAIL_ON_HOLD fail-closed (exit 3): OK"
 
 echo "=== 3a. Test TAMPERED bundle (manifest mismatch, expect fail-closed exit 3) ==="
@@ -121,12 +177,12 @@ if [[ "${TAMPER_RC}" -ne 3 ]]; then
   echo "Expected exit 3 for tampered bundle, got ${TAMPER_RC}" >&2
   exit 1
 fi
-grep -qx 'verdict=TAMPER_OR_INVALID' "${OUT_TAMPER}"
-grep -qx 'signature_verified=false' "${OUT_TAMPER}"
-grep -qx 'action_exit_code=3' "${OUT_TAMPER}"
-grep -qx 'verifier_exit_code=3' "${OUT_TAMPER}"
-grep -qx 'exit_code=3' "${OUT_TAMPER}"
-grep -q 'DIGEST_MISMATCH' "${SUM_TAMPER}"
+assert_single_output "${OUT_TAMPER}" "verdict" "TAMPER_OR_INVALID"
+assert_single_output "${OUT_TAMPER}" "signature_verified" "false"
+assert_single_output "${OUT_TAMPER}" "action_exit_code" "3"
+assert_single_output "${OUT_TAMPER}" "verifier_exit_code" "3"
+assert_single_output "${OUT_TAMPER}" "exit_code" "3"
+grep -Fq 'DIGEST_MISMATCH' "${SUM_TAMPER}"
 echo "TAMPERED bundle fail-closed (DIGEST_MISMATCH, exit 3): OK"
 
 echo "=== 3b. Test TAMPERED bundle with rewritten MANIFEST.sha256 (expect CHECK_HASH_MISMATCH, exit 3) ==="
@@ -144,6 +200,8 @@ PY
 
 OUT_CHAIN="${TMP_DIR}/chain.out"
 SUM_CHAIN="${TMP_DIR}/chain.summary.md"
+: > "${OUT_CHAIN}"
+: > "${SUM_CHAIN}"
 set +e
 GITHUB_OUTPUT="${OUT_CHAIN}" GITHUB_STEP_SUMMARY="${SUM_CHAIN}" \
   QP_BUNDLE_DIR="${REWRITTEN_DIR}" \
@@ -156,18 +214,124 @@ if [[ "${CHAIN_RC}" -ne 3 ]]; then
   echo "Expected exit 3 for rewritten-manifest tamper, got ${CHAIN_RC}" >&2
   exit 1
 fi
-grep -q 'CHECK_HASH_MISMATCH' "${SUM_CHAIN}"
+assert_single_output "${OUT_CHAIN}" "verdict" "TAMPER_OR_INVALID"
+assert_single_output "${OUT_CHAIN}" "signature_verified" "false"
+assert_single_output "${OUT_CHAIN}" "action_exit_code" "3"
+assert_single_output "${OUT_CHAIN}" "verifier_exit_code" "3"
+assert_single_output "${OUT_CHAIN}" "exit_code" "3"
+grep -Fq 'CHECK_HASH_MISMATCH' "${SUM_CHAIN}"
 echo "Rewritten-manifest tamper fail-closed (CHECK_HASH_MISMATCH, exit 3): OK"
 
-echo "=== 4. Test unsigned PASS bundle (expect INTEGRITY_OK_UNSIGNED, never PASS_READY_FOR_RELEASE) ==="
-OUT_UNSIGNED="${TMP_DIR}/unsigned.out"
-GITHUB_OUTPUT="${OUT_UNSIGNED}" GITHUB_STEP_SUMMARY="${TMP_DIR}/unsigned.md" \
+echo "=== 4a. Test missing-key PASS bundle fails closed under default release gate (exit 3) ==="
+OUT_UNSIGNED_DEFAULT="${TMP_DIR}/unsigned_default.out"
+SUM_UNSIGNED_DEFAULT="${TMP_DIR}/unsigned_default.md"
+: > "${OUT_UNSIGNED_DEFAULT}"
+: > "${SUM_UNSIGNED_DEFAULT}"
+set +e
+GITHUB_OUTPUT="${OUT_UNSIGNED_DEFAULT}" GITHUB_STEP_SUMMARY="${SUM_UNSIGNED_DEFAULT}" \
   QP_BUNDLE_DIR="${FIXTURES_DIR}/pass_bundle" \
   QP_PUBKEY="" \
   QP_FAIL_ON_HOLD="true" \
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
-grep -qx 'verdict=INTEGRITY_OK_UNSIGNED' "${OUT_UNSIGNED}"
-grep -qx 'signature_verified=false' "${OUT_UNSIGNED}"
-echo "Unsigned downgrade check (INTEGRITY_OK_UNSIGNED): OK"
+UNSIGNED_DEFAULT_RC=$?
+set -e
+if [[ "${UNSIGNED_DEFAULT_RC}" -ne 3 ]]; then
+  echo "Expected exit 3 for unsigned default release gate, got ${UNSIGNED_DEFAULT_RC}" >&2
+  exit 1
+fi
+assert_single_output "${OUT_UNSIGNED_DEFAULT}" "verdict" "INTEGRITY_OK_UNSIGNED"
+assert_single_output "${OUT_UNSIGNED_DEFAULT}" "signature_verified" "false"
+assert_single_output "${OUT_UNSIGNED_DEFAULT}" "action_exit_code" "3"
+assert_single_output "${OUT_UNSIGNED_DEFAULT}" "verifier_exit_code" "0"
+assert_single_output "${OUT_UNSIGNED_DEFAULT}" "exit_code" "3"
+grep -Fq 'SIGNATURE_REQUIRED' "${SUM_UNSIGNED_DEFAULT}"
+echo "Missing-key default gate fail-closed (SIGNATURE_REQUIRED, exit 3): OK"
+
+echo "=== 4b. Test missing-key PASS bundle with explicit QP_ALLOW_UNSIGNED=true (exit 0, INTEGRITY_OK_UNSIGNED) ==="
+OUT_UNSIGNED="${TMP_DIR}/unsigned.out"
+SUM_UNSIGNED="${TMP_DIR}/unsigned.md"
+: > "${OUT_UNSIGNED}"
+: > "${SUM_UNSIGNED}"
+GITHUB_OUTPUT="${OUT_UNSIGNED}" GITHUB_STEP_SUMMARY="${SUM_UNSIGNED}" \
+  QP_BUNDLE_DIR="${FIXTURES_DIR}/pass_bundle" \
+  QP_PUBKEY="" \
+  QP_FAIL_ON_HOLD="true" \
+  QP_ALLOW_UNSIGNED="true" \
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
+assert_single_output "${OUT_UNSIGNED}" "verdict" "INTEGRITY_OK_UNSIGNED"
+assert_single_output "${OUT_UNSIGNED}" "signature_verified" "false"
+assert_single_output "${OUT_UNSIGNED}" "action_exit_code" "0"
+assert_single_output "${OUT_UNSIGNED}" "verifier_exit_code" "0"
+assert_single_output "${OUT_UNSIGNED}" "exit_code" "0"
+echo "Missing-key explicit opt-in downgrade check (INTEGRITY_OK_UNSIGNED): OK"
+
+echo "4c. Exercise default, explicit opt-in and required signature policies on an unsigned fixture."
+UNSIGNED_FIXTURE="${TMP_DIR}/unsigned_no_sig_bundle"
+cp -R "${FIXTURES_DIR}/pass_bundle" "${UNSIGNED_FIXTURE}"
+rm -f "${UNSIGNED_FIXTURE}/MANIFEST.sig.json" "${UNSIGNED_FIXTURE}/MANIFEST.sha256.sig"
+
+OUT_NOSIG_DEFAULT="${TMP_DIR}/nosig_default.out"
+SUM_NOSIG_DEFAULT="${TMP_DIR}/nosig_default.md"
+: > "${OUT_NOSIG_DEFAULT}"
+: > "${SUM_NOSIG_DEFAULT}"
+set +e
+GITHUB_OUTPUT="${OUT_NOSIG_DEFAULT}" GITHUB_STEP_SUMMARY="${SUM_NOSIG_DEFAULT}" \
+  QP_BUNDLE_DIR="${UNSIGNED_FIXTURE}" \
+  QP_PUBKEY="" \
+  QP_FAIL_ON_HOLD="true" \
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
+NOSIG_DEFAULT_RC=$?
+set -e
+if [[ "${NOSIG_DEFAULT_RC}" -ne 3 ]]; then
+  echo "Expected exit 3 for unsigned fixture under default policy, got ${NOSIG_DEFAULT_RC}" >&2
+  exit 1
+fi
+assert_single_output "${OUT_NOSIG_DEFAULT}" "verdict" "INTEGRITY_OK_UNSIGNED"
+assert_single_output "${OUT_NOSIG_DEFAULT}" "signature_verified" "false"
+assert_single_output "${OUT_NOSIG_DEFAULT}" "action_exit_code" "3"
+assert_single_output "${OUT_NOSIG_DEFAULT}" "verifier_exit_code" "0"
+assert_single_output "${OUT_NOSIG_DEFAULT}" "exit_code" "3"
+grep -Fq 'SIGNATURE_REQUIRED' "${SUM_NOSIG_DEFAULT}"
+
+OUT_NOSIG_OPTIN="${TMP_DIR}/nosig_optin.out"
+SUM_NOSIG_OPTIN="${TMP_DIR}/nosig_optin.md"
+: > "${OUT_NOSIG_OPTIN}"
+: > "${SUM_NOSIG_OPTIN}"
+GITHUB_OUTPUT="${OUT_NOSIG_OPTIN}" GITHUB_STEP_SUMMARY="${SUM_NOSIG_OPTIN}" \
+  QP_BUNDLE_DIR="${UNSIGNED_FIXTURE}" \
+  QP_PUBKEY="" \
+  QP_FAIL_ON_HOLD="true" \
+  QP_ALLOW_UNSIGNED="true" \
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
+assert_single_output "${OUT_NOSIG_OPTIN}" "verdict" "INTEGRITY_OK_UNSIGNED"
+assert_single_output "${OUT_NOSIG_OPTIN}" "signature_verified" "false"
+assert_single_output "${OUT_NOSIG_OPTIN}" "action_exit_code" "0"
+assert_single_output "${OUT_NOSIG_OPTIN}" "verifier_exit_code" "0"
+assert_single_output "${OUT_NOSIG_OPTIN}" "exit_code" "0"
+
+OUT_NOSIG_WITH_KEY="${TMP_DIR}/nosig_with_key.out"
+SUM_NOSIG_WITH_KEY="${TMP_DIR}/nosig_with_key.md"
+: > "${OUT_NOSIG_WITH_KEY}"
+: > "${SUM_NOSIG_WITH_KEY}"
+set +e
+GITHUB_OUTPUT="${OUT_NOSIG_WITH_KEY}" GITHUB_STEP_SUMMARY="${SUM_NOSIG_WITH_KEY}" \
+  QP_BUNDLE_DIR="${UNSIGNED_FIXTURE}" \
+  QP_PUBKEY="${FIXTURES_DIR}/demo-pub.pem" \
+  QP_ALLOW_UNSIGNED="true" \
+  QP_FAIL_ON_HOLD="true" \
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
+NOSIG_WITH_KEY_RC=$?
+set -e
+if [[ "${NOSIG_WITH_KEY_RC}" -ne 3 ]]; then
+  echo "Expected exit 3 when trusted pubkey is supplied for unsigned bundle, got ${NOSIG_WITH_KEY_RC}" >&2
+  exit 1
+fi
+assert_single_output "${OUT_NOSIG_WITH_KEY}" "verdict" "TAMPER_OR_INVALID"
+assert_single_output "${OUT_NOSIG_WITH_KEY}" "signature_verified" "false"
+assert_single_output "${OUT_NOSIG_WITH_KEY}" "action_exit_code" "3"
+assert_single_output "${OUT_NOSIG_WITH_KEY}" "verifier_exit_code" "3"
+assert_single_output "${OUT_NOSIG_WITH_KEY}" "exit_code" "3"
+grep -Fq 'LEGACY_SIG_DISALLOWED_BY_POLICY' "${SUM_NOSIG_WITH_KEY}"
+echo "Truly unsigned bundle checks (default blocked, opt-in downgraded, key supplied rejected): OK"
 
 echo "ALL GITHUB ACTION TESTS PASSED (exit 0)"

@@ -74,8 +74,12 @@ class VerifiedBundleSnapshot:
     llm_calls_in_verdict_path: int | None
     manifest_bytes: bytes
     evidence_bytes: bytes
-    evidence: dict[str, Any]
     message: str
+
+    @property
+    def evidence(self) -> dict[str, Any]:
+        """Return a fresh parsed copy derived from the verified evidence bytes."""
+        return json_object(self.evidence_bytes, "EVIDENCE_JSON_INVALID", EVIDENCE)
 
     def to_cli_result(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -381,7 +385,6 @@ def verify_bundle_snapshot(
         llm_calls_in_verdict_path=llm_calls,
         manifest_bytes=manifest,
         evidence_bytes=evidence,
-        evidence=parsed_evidence,
         message=message,
     )
 

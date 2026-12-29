@@ -21,6 +21,18 @@ SUPPORTED_VERDICTS = frozenset(
     {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED", "INTEGRITY_OK_UNSIGNED"}
 )
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x85\u2028\u2029]")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_REQUIRED_CHECK_STR_FIELDS = ("check_id", "invoice_or_order")
+_REQUIRED_CHECK_INT_FIELDS = ("expected_cents", "actual_cents", "delta_cents")
+
+
+def _expand_input_path(raw: str, *, name: str) -> Path:
+    """Expand user home prefixes without stripping path whitespace or leaking RuntimeError."""
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"Cannot expand home directory in {name}: {exc}") from exc
 
 
 def _parse_bool(raw: str | None, *, default: bool = False, name: str = "boolean input") -> bool:
@@ -53,10 +65,50 @@ def _parse_verifier_json_output(raw_stdout: str) -> dict[str, Any]:
     return decoded
 
 
+def _validate_check_item(item: Any, index: int) -> dict[str, Any]:
+    """Validate one check ledger entry and return a defensive normalized copy."""
+    if not isinstance(item, Mapping):
+        raise ValueError(f"Verified check at index {index} must be a mapping")
+
+    for field in _REQUIRED_CHECK_STR_FIELDS:
+        if field not in item or not isinstance(item[field], str):
+            raise ValueError(f"Verified check at index {index} missing or non-string {field!r}")
+
+    if "category" in item and not isinstance(item["category"], str):
+        raise ValueError(f"Verified check at index {index} has non-string 'category'")
+
+    for field in _REQUIRED_CHECK_INT_FIELDS:
+        if field not in item or type(item[field]) is not int:
+            raise ValueError(f"Verified check at index {index} missing or non-integer {field!r}")
+
+    if "passed" not in item or type(item["passed"]) is not bool:
+        raise ValueError(f"Verified check at index {index} must have a boolean 'passed' field")
+
+    expected_cents: int = item["expected_cents"]
+    actual_cents: int = item["actual_cents"]
+    delta_cents: int = item["delta_cents"]
+    passed: bool = item["passed"]
+
+    if actual_cents - expected_cents != delta_cents:
+        raise ValueError(f"Verified check at index {index} has inconsistent delta_cents")
+    if passed is not (delta_cents == 0):
+        raise ValueError(f"Verified check at index {index} has passed/delta_cents mismatch")
+
+    return {
+        "check_id": item["check_id"],
+        "invoice_or_order": item["invoice_or_order"],
+        "expected_cents": expected_cents,
+        "actual_cents": actual_cents,
+        "delta_cents": delta_cents,
+        "passed": passed,
+    }
+
+
 def _validate_verified_result(
     payload: Mapping[str, Any],
     *,
     checks: Any,
+    expect_signature: bool | None = None,
 ) -> tuple[str, bool, str, str, int, int, list[dict[str, Any]], int | None]:
     """Validate strict field types and invariants on verified bundle metadata."""
     verdict = payload.get("verdict")
@@ -67,6 +119,11 @@ def _validate_verified_result(
     if type(sig_raw) is not bool:
         raise ValueError(f"signature_verified must be a JSON boolean, got {type(sig_raw).__name__}")
     signature_verified = sig_raw is True
+
+    if expect_signature is True and not signature_verified:
+        raise ValueError("Trusted pubkey was supplied, so signature_verified must be true")
+    if expect_signature is False and signature_verified:
+        raise ValueError("No trusted pubkey was supplied, so signature_verified must be false")
 
     bundle_sha256 = payload.get("manifest_sha256")
     if not isinstance(bundle_sha256, str) or not SHA256_HEX_RE.fullmatch(bundle_sha256):
@@ -83,21 +140,59 @@ def _validate_verified_result(
     if type(drift_count) is not int or drift_count < 0:
         raise ValueError("Verified drift_count must be a nonnegative integer")
 
-    if not isinstance(checks, list) or len(checks) != matched_count + drift_count:
-        raise ValueError("Verified checks list is unavailable or inconsistent with counts")
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("Verified checks list must be a non-empty list")
+    if len(checks) != matched_count + drift_count:
+        raise ValueError("Verified checks list length is inconsistent with counts")
 
-    if verdict == "PASS_READY_FOR_RELEASE" and (not signature_verified or drift_count != 0):
-        raise ValueError("PASS_READY_FOR_RELEASE requires signature_verified=true and drift_count=0")
-    if verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
-        raise ValueError("HOLD_REGRESSION_DETECTED requires drift_count > 0")
-    if verdict == "INTEGRITY_OK_UNSIGNED" and (signature_verified or drift_count != 0):
-        raise ValueError("INTEGRITY_OK_UNSIGNED requires signature_verified=false and drift_count=0")
+    if "total_checks" in payload:
+        total_checks = payload["total_checks"]
+        if type(total_checks) is not int or total_checks != len(checks):
+            raise ValueError("Verified total_checks disagrees with checks list length")
+
+    validated_checks: list[dict[str, Any]] = []
+    computed_matched = 0
+    computed_drift = 0
+    for idx, item in enumerate(checks):
+        validated = _validate_check_item(item, idx)
+        if validated["passed"]:
+            computed_matched += 1
+        else:
+            computed_drift += 1
+        validated_checks.append(validated)
+
+    if computed_matched != matched_count or computed_drift != drift_count:
+        raise ValueError(
+            f"Verified check ledger counts (matched={computed_matched}, drift={computed_drift}) "
+            f"disagree with reported counts (matched={matched_count}, drift={drift_count})"
+        )
+
+    expected_bundle_verdict = (
+        "PASS_READY_FOR_RELEASE" if computed_drift == 0 else "HOLD_REGRESSION_DETECTED"
+    )
+    if "bundle_verdict" in payload:
+        bundle_verdict = payload["bundle_verdict"]
+        if not isinstance(bundle_verdict, str) or bundle_verdict != expected_bundle_verdict:
+            raise ValueError(
+                f"Verifier bundle_verdict {bundle_verdict!r} disagrees with expected "
+                f"{expected_bundle_verdict!r}"
+            )
+
+    expected_verdict = (
+        "HOLD_REGRESSION_DETECTED"
+        if computed_drift > 0
+        else ("PASS_READY_FOR_RELEASE" if signature_verified else "INTEGRITY_OK_UNSIGNED")
+    )
+    if verdict != expected_verdict:
+        raise ValueError(
+            f"Verifier verdict {verdict!r} disagrees with expected {expected_verdict!r}"
+        )
 
     llm_calls: int | None = None
     if "llm_calls_in_verdict_path" in payload:
         raw_llm = payload["llm_calls_in_verdict_path"]
-        if type(raw_llm) is not int or raw_llm < 0:
-            raise ValueError("llm_calls_in_verdict_path must be a nonnegative integer")
+        if type(raw_llm) is not int or raw_llm != 0:
+            raise ValueError("llm_calls_in_verdict_path must be integer 0")
         llm_calls = raw_llm
 
     return (
@@ -105,21 +200,56 @@ def _validate_verified_result(
         signature_verified,
         bundle_sha256,
         chain_head_sha256,
-        matched_count,
-        drift_count,
-        list(checks),
+        computed_matched,
+        computed_drift,
+        validated_checks,
         llm_calls,
     )
 
 
-def _write_outputs(outputs: dict[str, str]) -> None:
+def _sanitize_single_line(raw: Any) -> str:
+    return _LINE_BREAK_RE.sub(" ", str(raw))
+
+
+def _write_text_append(path_str: str | None, content: str) -> None:
+    if not path_str:
+        return
+    with Path(path_str).open("a", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+def _build_outputs(
+    *,
+    verdict: str,
+    bundle_sha256: str,
+    chain_head_sha256: str,
+    matched_count: int,
+    drift_count: int,
+    signature_verified: bool,
+    action_exit_code: int,
+    verifier_exit_code: int,
+) -> dict[str, str]:
+    return {
+        "verdict": verdict,
+        "bundle_sha256": bundle_sha256,
+        "chain_head_sha256": chain_head_sha256,
+        "matched_count": str(matched_count),
+        "drift_count": str(drift_count),
+        "signature_verified": "true" if signature_verified else "false",
+        "action_exit_code": str(action_exit_code),
+        "verifier_exit_code": str(verifier_exit_code),
+        "exit_code": str(action_exit_code),
+    }
+
+
+def _write_outputs(outputs: Mapping[str, str]) -> None:
     out_path = os.environ.get("GITHUB_OUTPUT")
     if not out_path:
         return
-    with Path(out_path).open("a", encoding="utf-8") as handle:
-        for key, value in outputs.items():
-            clean_val = str(value).replace("\r", " ").replace("\n", " ")
-            handle.write(f"{key}={clean_val}\n")
+    rendered = "".join(
+        f"{key}={_sanitize_single_line(value)}\n" for key, value in outputs.items()
+    )
+    _write_text_append(out_path, rendered)
 
 
 def _format_cents(cents: int) -> str:
@@ -137,10 +267,32 @@ def _format_delta_cents(cents: int) -> str:
 
 
 def _md_cell(raw: Any) -> str:
-    return str(raw).replace("\\", "\\\\").replace("|", "\\|").replace("`", "'").replace("\r", " ").replace("\n", " ")
+    return (
+        _sanitize_single_line(raw)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "'")
+    )
 
 
-def _write_step_summary(
+def _md_code_span(raw: Any) -> str:
+    """Render arbitrary text inside a safely delimited CommonMark inline code span."""
+    text = _sanitize_single_line(raw)
+    if not text:
+        return "`(none)`"
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * (max_run + 1)
+    needs_padding = (
+        text.startswith("`")
+        or text.endswith("`")
+        or (text.startswith(" ") and text.endswith(" ") and bool(text.strip()))
+    )
+    if needs_padding:
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
+def _render_step_summary(
     *,
     bundle_dir: Path,
     verdict: str,
@@ -155,11 +307,7 @@ def _write_step_summary(
     error_code: str,
     error_message: str,
     checks: list[dict[str, Any]],
-) -> None:
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not summary_path:
-        return
-
+) -> str:
     llm_cell = str(llm_calls_in_verdict_path) if llm_calls_in_verdict_path is not None else "unavailable"
     lines: list[str] = [
         "## QuorumProof Offline Release Verification",
@@ -186,7 +334,7 @@ def _write_step_summary(
                 "### Failure Details (Fail-Closed)",
                 "",
                 f"- Error Code: `{_md_cell(error_code)}`",
-                f"- Message: {_md_cell(error_message)}",
+                f"- Message: {_md_code_span(error_message)}",
             ]
         )
 
@@ -200,22 +348,86 @@ def _write_step_summary(
                 "| --- | --- | ---: | ---: | ---: | --- |",
             ]
         )
-        for item in checks:
-            status = "PASS" if item.get("passed") else "HOLD"
+        for idx, item in enumerate(checks):
+            validated = _validate_check_item(item, idx)
+            status = "PASS" if validated["passed"] else "HOLD"
             lines.append(
                 "| `{check_id}` | `{rec}` | {exp} | {act} | {delta} | `{status}` |".format(
-                    check_id=_md_cell(item.get("check_id", "")),
-                    rec=_md_cell(item.get("invoice_or_order", "")),
-                    exp=_format_cents(int(item.get("expected_cents", 0))),
-                    act=_format_cents(int(item.get("actual_cents", 0))),
-                    delta=_format_delta_cents(int(item.get("delta_cents", 0))),
+                    check_id=_md_cell(validated["check_id"]),
+                    rec=_md_cell(validated["invoice_or_order"]),
+                    exp=_format_cents(validated["expected_cents"]),
+                    act=_format_cents(validated["actual_cents"]),
+                    delta=_format_delta_cents(validated["delta_cents"]),
                     status=status,
                 )
             )
 
     lines.append("")
-    with Path(summary_path).open("a", encoding="utf-8") as handle:
-        handle.write("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _write_step_summary(
+    *,
+    bundle_dir: Path,
+    verdict: str,
+    bundle_sha256: str,
+    chain_head_sha256: str,
+    matched_count: int,
+    drift_count: int,
+    signature_verified: bool,
+    action_exit_code: int,
+    verifier_exit_code: int,
+    llm_calls_in_verdict_path: int | None,
+    error_code: str,
+    error_message: str,
+    checks: list[dict[str, Any]],
+) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    rendered = _render_step_summary(
+        bundle_dir=bundle_dir,
+        verdict=verdict,
+        bundle_sha256=bundle_sha256,
+        chain_head_sha256=chain_head_sha256,
+        matched_count=matched_count,
+        drift_count=drift_count,
+        signature_verified=signature_verified,
+        action_exit_code=action_exit_code,
+        verifier_exit_code=verifier_exit_code,
+        llm_calls_in_verdict_path=llm_calls_in_verdict_path,
+        error_code=error_code,
+        error_message=error_message,
+        checks=checks,
+    )
+    _write_text_append(summary_path, rendered)
+
+
+def _build_report(
+    *,
+    action_exit_code: int,
+    verifier_exit_code: int,
+    verdict: str,
+    bundle_sha256: str,
+    chain_head_sha256: str,
+    matched_count: int,
+    drift_count: int,
+    signature_verified: bool,
+    error_code: str,
+    error_message: str,
+) -> dict[str, Any]:
+    return {
+        "action_exit_code": action_exit_code,
+        "verifier_exit_code": verifier_exit_code,
+        "verdict": verdict,
+        "bundle_sha256": bundle_sha256,
+        "chain_head_sha256": chain_head_sha256,
+        "matched_count": matched_count,
+        "drift_count": drift_count,
+        "signature_verified": signature_verified,
+        "error": error_code or None,
+        "message": error_message or None,
+    }
 
 
 def _emit_result(
@@ -234,47 +446,128 @@ def _emit_result(
     error_message: str,
     checks: list[dict[str, Any]],
 ) -> tuple[int, dict[str, Any]]:
-    outputs = {
-        "verdict": verdict,
-        "bundle_sha256": bundle_sha256,
-        "chain_head_sha256": chain_head_sha256,
-        "matched_count": str(matched_count),
-        "drift_count": str(drift_count),
-        "signature_verified": "true" if signature_verified else "false",
-        "action_exit_code": str(action_exit_code),
-        "verifier_exit_code": str(verifier_exit_code),
-        "exit_code": str(action_exit_code),
-    }
-    _write_outputs(outputs)
-    _write_step_summary(
-        bundle_dir=bundle_dir,
-        verdict=verdict,
-        bundle_sha256=bundle_sha256,
-        chain_head_sha256=chain_head_sha256,
-        matched_count=matched_count,
-        drift_count=drift_count,
-        signature_verified=signature_verified,
-        action_exit_code=action_exit_code,
-        verifier_exit_code=verifier_exit_code,
-        llm_calls_in_verdict_path=llm_calls_in_verdict_path,
-        error_code=error_code,
-        error_message=error_message,
-        checks=checks,
-    )
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
 
-    report: dict[str, Any] = {
-        "action_exit_code": action_exit_code,
-        "verifier_exit_code": verifier_exit_code,
-        "verdict": verdict,
-        "bundle_sha256": bundle_sha256,
-        "chain_head_sha256": chain_head_sha256,
-        "matched_count": matched_count,
-        "drift_count": drift_count,
-        "signature_verified": signature_verified,
-        "error": error_code or None,
-        "message": error_message or None,
-    }
-    print(json.dumps(report, sort_keys=True))
+    def _fail_closed_state(code: str, message: str) -> tuple[int, dict[str, str], dict[str, Any], str]:
+        fail_outputs = _build_outputs(
+            verdict="TAMPER_OR_INVALID",
+            bundle_sha256="",
+            chain_head_sha256="",
+            matched_count=0,
+            drift_count=0,
+            signature_verified=False,
+            action_exit_code=3,
+            verifier_exit_code=3,
+        )
+        fail_report = _build_report(
+            action_exit_code=3,
+            verifier_exit_code=3,
+            verdict="TAMPER_OR_INVALID",
+            bundle_sha256="",
+            chain_head_sha256="",
+            matched_count=0,
+            drift_count=0,
+            signature_verified=False,
+            error_code=code,
+            error_message=message,
+        )
+        return 3, fail_outputs, fail_report, json.dumps(fail_report, sort_keys=True)
+
+    # 1. Render complete summary, outputs, and JSON report in memory before writing any file.
+    try:
+        summary_markdown = _render_step_summary(
+            bundle_dir=bundle_dir,
+            verdict=verdict,
+            bundle_sha256=bundle_sha256,
+            chain_head_sha256=chain_head_sha256,
+            matched_count=matched_count,
+            drift_count=drift_count,
+            signature_verified=signature_verified,
+            action_exit_code=action_exit_code,
+            verifier_exit_code=verifier_exit_code,
+            llm_calls_in_verdict_path=llm_calls_in_verdict_path,
+            error_code=error_code,
+            error_message=error_message,
+            checks=checks,
+        )
+        outputs = _build_outputs(
+            verdict=verdict,
+            bundle_sha256=bundle_sha256,
+            chain_head_sha256=chain_head_sha256,
+            matched_count=matched_count,
+            drift_count=drift_count,
+            signature_verified=signature_verified,
+            action_exit_code=action_exit_code,
+            verifier_exit_code=verifier_exit_code,
+        )
+        report = _build_report(
+            action_exit_code=action_exit_code,
+            verifier_exit_code=verifier_exit_code,
+            verdict=verdict,
+            bundle_sha256=bundle_sha256,
+            chain_head_sha256=chain_head_sha256,
+            matched_count=matched_count,
+            drift_count=drift_count,
+            signature_verified=signature_verified,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        report_json = json.dumps(report, sort_keys=True)
+    except (ValueError, TypeError, KeyError) as exc:
+        err_msg = f"Failed to format verification summary: {exc}"
+        action_exit_code, outputs, report, report_json = _fail_closed_state(
+            "SUMMARY_FORMAT_FAILED", err_msg
+        )
+        summary_markdown = _render_step_summary(
+            bundle_dir=bundle_dir,
+            verdict="TAMPER_OR_INVALID",
+            bundle_sha256="",
+            chain_head_sha256="",
+            matched_count=0,
+            drift_count=0,
+            signature_verified=False,
+            action_exit_code=3,
+            verifier_exit_code=3,
+            llm_calls_in_verdict_path=None,
+            error_code="SUMMARY_FORMAT_FAILED",
+            error_message=err_msg,
+            checks=[],
+        )
+
+    # 2. Write step summary BEFORE publishing GITHUB_OUTPUT so summary I/O failures never
+    # leave action_exit_code=0 or a passing verdict recorded in GITHUB_OUTPUT.
+    summary_written = False
+    if summary_path:
+        try:
+            _write_text_append(summary_path, summary_markdown)
+            summary_written = True
+        except (OSError, UnicodeError) as exc:
+            err_msg = f"Failed to write GITHUB_STEP_SUMMARY: {exc}"
+            action_exit_code, outputs, report, report_json = _fail_closed_state(
+                "STEP_SUMMARY_WRITE_FAILED", err_msg
+            )
+
+    # 3. Publish GITHUB_OUTPUT only after summary formatting and writing succeed (or with
+    # the fail-closed failure outputs if summary writing failed).
+    try:
+        _write_outputs(outputs)
+    except (OSError, UnicodeError) as exc:
+        err_msg = f"Failed to write GITHUB_OUTPUT: {exc}"
+        action_exit_code, _, report, report_json = _fail_closed_state(
+            "GITHUB_OUTPUT_WRITE_FAILED", err_msg
+        )
+        if summary_written and summary_path:
+            try:
+                _write_text_append(
+                    summary_path,
+                    "\n### Output Write Failure (Fail-Closed)\n\n"
+                    "- Error Code: `GITHUB_OUTPUT_WRITE_FAILED`\n"
+                    f"- Message: {_md_code_span(err_msg)}\n",
+                )
+            except (OSError, UnicodeError):
+                pass
+
+    print(report_json)
     return action_exit_code, report
 
 
@@ -283,42 +576,32 @@ def run_verification(
     pubkey: Path | None = None,
     allow_legacy_sig: bool = False,
     fail_on_hold: bool = True,
+    allow_unsigned: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     from quorumproof_verify.cli import verify_bundle_snapshot
     from quorumproof_verify.crypto import CliError
 
-    if type(allow_legacy_sig) is not bool:
-        return _emit_result(
-            bundle_dir=bundle_dir,
-            verdict="TAMPER_OR_INVALID",
-            bundle_sha256="",
-            chain_head_sha256="",
-            matched_count=0,
-            drift_count=0,
-            signature_verified=False,
-            action_exit_code=3,
-            verifier_exit_code=3,
-            llm_calls_in_verdict_path=None,
-            error_code="INVALID_BOOLEAN_INPUT",
-            error_message="allow_legacy_sig must be a boolean",
-            checks=[],
-        )
-    if type(fail_on_hold) is not bool:
-        return _emit_result(
-            bundle_dir=bundle_dir,
-            verdict="TAMPER_OR_INVALID",
-            bundle_sha256="",
-            chain_head_sha256="",
-            matched_count=0,
-            drift_count=0,
-            signature_verified=False,
-            action_exit_code=3,
-            verifier_exit_code=3,
-            llm_calls_in_verdict_path=None,
-            error_code="INVALID_BOOLEAN_INPUT",
-            error_message="fail_on_hold must be a boolean",
-            checks=[],
-        )
+    for flag_name, flag_val in (
+        ("allow_legacy_sig", allow_legacy_sig),
+        ("fail_on_hold", fail_on_hold),
+        ("allow_unsigned", allow_unsigned),
+    ):
+        if type(flag_val) is not bool:
+            return _emit_result(
+                bundle_dir=bundle_dir,
+                verdict="TAMPER_OR_INVALID",
+                bundle_sha256="",
+                chain_head_sha256="",
+                matched_count=0,
+                drift_count=0,
+                signature_verified=False,
+                action_exit_code=3,
+                verifier_exit_code=3,
+                llm_calls_in_verdict_path=None,
+                error_code="INVALID_BOOLEAN_INPUT",
+                error_message=f"{flag_name} must be a boolean",
+                checks=[],
+            )
 
     try:
         snapshot = verify_bundle_snapshot(
@@ -347,7 +630,8 @@ def run_verification(
         cli_result = snapshot.to_cli_result() if hasattr(snapshot, "to_cli_result") else snapshot
         if not isinstance(cli_result, Mapping):
             raise ValueError("Verifier did not return a JSON-compatible object")
-        raw_checks = snapshot.evidence.get("checks") if hasattr(snapshot, "evidence") and isinstance(snapshot.evidence, Mapping) else None
+        evidence_doc = snapshot.evidence if hasattr(snapshot, "evidence") else None
+        raw_checks = evidence_doc.get("checks") if isinstance(evidence_doc, Mapping) else None
         (
             verdict,
             signature_verified,
@@ -357,7 +641,11 @@ def run_verification(
             drift_count,
             checks,
             llm_calls,
-        ) = _validate_verified_result(cli_result, checks=raw_checks)
+        ) = _validate_verified_result(
+            cli_result,
+            checks=raw_checks,
+            expect_signature=(pubkey is not None),
+        )
     except ValueError as exc:
         return _emit_result(
             bundle_dir=bundle_dir,
@@ -376,7 +664,21 @@ def run_verification(
         )
 
     cli_exit = 0
-    final_exit = 2 if (fail_on_hold and verdict == "HOLD_REGRESSION_DETECTED") else cli_exit
+    error_code = ""
+    error_message = ""
+    if not signature_verified and not allow_unsigned:
+        final_exit = 3
+        error_code = "SIGNATURE_REQUIRED"
+        error_message = (
+            "Unsigned verification cannot pass the default release gate; "
+            "supply a trusted --pubkey / QP_PUBKEY or explicitly set "
+            "--allow-unsigned / QP_ALLOW_UNSIGNED=true for integrity-only verification."
+        )
+    elif fail_on_hold and verdict == "HOLD_REGRESSION_DETECTED":
+        final_exit = 2
+    else:
+        final_exit = cli_exit
+
     return _emit_result(
         bundle_dir=bundle_dir,
         verdict=verdict,
@@ -388,8 +690,8 @@ def run_verification(
         action_exit_code=final_exit,
         verifier_exit_code=cli_exit,
         llm_calls_in_verdict_path=llm_calls,
-        error_code="",
-        error_message="",
+        error_code=error_code,
+        error_message=error_message,
         checks=checks,
     )
 
@@ -418,6 +720,11 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("QP_FAIL_ON_HOLD", ""),
         help="true or false (default: true).",
     )
+    parser.add_argument(
+        "--allow-unsigned",
+        default=os.environ.get("QP_ALLOW_UNSIGNED", ""),
+        help="true or false (default: false). Explicitly allow unsigned integrity-only verification when no pubkey is supplied.",
+    )
     args = parser.parse_args(argv)
 
     if not args.bundle_dir.strip():
@@ -438,9 +745,29 @@ def main(argv: list[str] | None = None) -> int:
         )
         return exit_code
 
+    try:
+        bundle_dir = _expand_input_path(args.bundle_dir, name="QP_BUNDLE_DIR")
+    except ValueError as exc:
+        exit_code, _ = _emit_result(
+            bundle_dir=Path(args.bundle_dir),
+            verdict="TAMPER_OR_INVALID",
+            bundle_sha256="",
+            chain_head_sha256="",
+            matched_count=0,
+            drift_count=0,
+            signature_verified=False,
+            action_exit_code=3,
+            verifier_exit_code=3,
+            llm_calls_in_verdict_path=None,
+            error_code="INVALID_PATH_INPUT",
+            error_message=str(exc),
+            checks=[],
+        )
+        return exit_code
+
     if args.pubkey != "" and not args.pubkey.strip():
         exit_code, _ = _emit_result(
-            bundle_dir=Path(args.bundle_dir).expanduser(),
+            bundle_dir=bundle_dir,
             verdict="TAMPER_OR_INVALID",
             bundle_sha256="",
             chain_head_sha256="",
@@ -457,15 +784,40 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     try:
+        pubkey_path = (
+            _expand_input_path(args.pubkey, name="QP_PUBKEY") if args.pubkey else None
+        )
+    except ValueError as exc:
+        exit_code, _ = _emit_result(
+            bundle_dir=bundle_dir,
+            verdict="TAMPER_OR_INVALID",
+            bundle_sha256="",
+            chain_head_sha256="",
+            matched_count=0,
+            drift_count=0,
+            signature_verified=False,
+            action_exit_code=3,
+            verifier_exit_code=3,
+            llm_calls_in_verdict_path=None,
+            error_code="INVALID_PATH_INPUT",
+            error_message=str(exc),
+            checks=[],
+        )
+        return exit_code
+
+    try:
         allow_legacy_sig = _parse_bool(
             args.allow_legacy_sig, default=False, name="QP_ALLOW_LEGACY_SIG"
         )
         fail_on_hold = _parse_bool(
             args.fail_on_hold, default=True, name="QP_FAIL_ON_HOLD"
         )
+        allow_unsigned = _parse_bool(
+            args.allow_unsigned, default=False, name="QP_ALLOW_UNSIGNED"
+        )
     except ValueError as exc:
         exit_code, _ = _emit_result(
-            bundle_dir=Path(args.bundle_dir).expanduser(),
+            bundle_dir=bundle_dir,
             verdict="TAMPER_OR_INVALID",
             bundle_sha256="",
             chain_head_sha256="",
@@ -481,12 +833,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return exit_code
 
-    pubkey_path = Path(args.pubkey.strip()).expanduser() if args.pubkey else None
     exit_code, _ = run_verification(
-        bundle_dir=Path(args.bundle_dir).expanduser(),
+        bundle_dir=bundle_dir,
         pubkey=pubkey_path,
         allow_legacy_sig=allow_legacy_sig,
         fail_on_hold=fail_on_hold,
+        allow_unsigned=allow_unsigned,
     )
     return exit_code
 

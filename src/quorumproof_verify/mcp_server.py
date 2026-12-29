@@ -48,6 +48,11 @@ SUPPORTED_VERDICTS = frozenset(
 SUPPORTED_BUNDLE_VERDICTS = frozenset(
     {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED"}
 )
+_VERDICT_TO_STATUS: dict[str, str] = {
+    "PASS_READY_FOR_RELEASE": "pass",
+    "HOLD_REGRESSION_DETECTED": "hold",
+    "INTEGRITY_OK_UNSIGNED": "unsigned",
+}
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SERVER_NAME = "quorumproof-verify"
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per JSON-RPC message
@@ -388,12 +393,27 @@ def _validate_verified_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise CliError("VERIFIER_OUTPUT_INVALID", "drift_count must be a nonnegative integer")
     if type(files_verified) is not int or files_verified <= 0:
         raise CliError("VERIFIER_OUTPUT_INVALID", "files_verified must be a positive integer")
-    if verdict == "PASS_READY_FOR_RELEASE" and (not sig_verified or drift_count != 0):
-        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent PASS_READY_FOR_RELEASE payload")
-    if verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
-        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent HOLD_REGRESSION_DETECTED payload")
-    if verdict == "INTEGRITY_OK_UNSIGNED" and (sig_verified or drift_count != 0):
-        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent INTEGRITY_OK_UNSIGNED payload")
+    if "total_checks" in payload:
+        total_checks = payload["total_checks"]
+        if type(total_checks) is not int or total_checks != matched_count + drift_count:
+            raise CliError(
+                "VERIFIER_OUTPUT_INVALID",
+                "total_checks must equal matched_count + drift_count",
+            )
+    expected_verdict = (
+        bundle_verdict
+        if sig_verified or bundle_verdict != "PASS_READY_FOR_RELEASE"
+        else "INTEGRITY_OK_UNSIGNED"
+    )
+    if verdict != expected_verdict:
+        raise CliError(
+            "VERIFIER_OUTPUT_INVALID",
+            f"Inconsistent verdict {verdict!r} for bundle_verdict={bundle_verdict!r} and signature_verified={sig_verified}",
+        )
+    if bundle_verdict == "PASS_READY_FOR_RELEASE" and (drift_count != 0 or matched_count == 0):
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent PASS_READY_FOR_RELEASE counts")
+    if bundle_verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
+        raise CliError("VERIFIER_OUTPUT_INVALID", "Inconsistent HOLD_REGRESSION_DETECTED counts")
     if "llm_calls_in_verdict_path" in payload:
         llm_calls = payload["llm_calls_in_verdict_path"]
         if type(llm_calls) is not int or llm_calls < 0:
@@ -416,7 +436,7 @@ def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
                 "ARGUMENTS_INVALID",
                 "'pubkey_path' must be a non-empty string path when supplied",
             )
-        pubkey_path = Path(pubkey_raw.strip())
+        pubkey_path = Path(pubkey_raw)
 
     raw_legacy = args.get("allow_legacy_sig", False)
     if type(raw_legacy) is not bool:
@@ -436,7 +456,7 @@ def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "command": "bundle",
             "verified": False,
-            "exit_code": 3,
+            "exit_code": exc.exit_code,
             "status": "tamper" if exc.exit_code == 1 else "invalid",
             "error": exc.code,
             "message": str(exc),
@@ -447,8 +467,8 @@ def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
     verified_payload = _validate_verified_payload(snapshot.to_cli_result())
     result: dict[str, Any] = {
         "command": "bundle",
-        "status": "pass",
         **verified_payload,
+        "status": _VERDICT_TO_STATUS[verified_payload["verdict"]],
         "verified": True,
         "exit_code": 0,
         "bundle_dir": str(bundle_path),
