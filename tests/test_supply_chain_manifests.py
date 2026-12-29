@@ -48,7 +48,9 @@ def test_validator_rejects_invalid_inputs_with_and_without_python_optimization(t
     )
     for opt_flags in ([], ["-O"], ["-OO"]):
         proc = subprocess.run(
-            [sys.executable, *opt_flags, "-c", code, str(VALIDATOR_PATH), str(bad_server)],
+            [sys.executable, "-I", *opt_flags, "-c", code, str(VALIDATOR_PATH), str(bad_server)],
+            cwd=str(tmp_path),
+            env={k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ},
             capture_output=True,
             text=True,
             check=False,
@@ -64,7 +66,7 @@ def test_yaml_parser_single_stdlib_parser_block_scalars_and_document_boundaries(
     shadow_dir = tmp_path / "shadow"
     shadow_dir.mkdir()
     (shadow_dir / "yaml.py").write_text("raise RuntimeError('SHADOWED_YAML_IMPORTED')\n", encoding="utf-8")
-    env = dict(os.environ)
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
     env["PYTHONPATH"] = str(shadow_dir)
     probe = (
         "import importlib.util, pathlib, sys; "
@@ -392,10 +394,8 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
     wf_first_key_if = tmp_path / "wf_first_key_if.yml"
     wf_first_key_if.write_text(
         good_text.replace(
-            "      - name: Re-validate artifact manifest with mcp-publisher\n"
-            "        run: |\n"
-            "          set -euo pipefail\n"
-            "          ./mcp-publisher validate validated-manifest/server.json",
+            good_text[good_text.index("      - name: Re-validate artifact manifest"):
+                      good_text.index("      - name: Authenticate via GitHub Actions")].rstrip(),
             "      - run: |\n"
             "          set -euo pipefail\n"
             "          ./mcp-publisher validate validated-manifest/server.json\n"
@@ -410,7 +410,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
     wf_coe = tmp_path / "wf_coe.yml"
     wf_coe.write_text(
         good_text.replace(
-            "      - name: Validate server.json with mcp-publisher\n        run: |",
+            "      - name: Validate server.json with mcp-publisher\n        id: validated\n        run: |",
             "      - name: Validate server.json with mcp-publisher\n        continue-on-error: true\n        run: |",
             1,
         ),
@@ -787,3 +787,24 @@ def test_vanta_custom_resource_schema_valid() -> None:
         "soc2Cc81Compliant",
     ):
         assert key in props
+
+
+def test_strict_release_gate_inputs(tmp_path: Path) -> None:
+    mod = _load_validator()
+    assert mod.parse_yaml_safe("---\n...\n") is None
+    original = WORKFLOW_PATH.read_bytes().decode()
+    path = tmp_path / "release.yml"
+    for old, new in [
+        ("type: choice", "type: boolean"),
+        ("name: Publish", "name: >\n  Publish"),
+        ("name: Publish", "name:\rPublish"),
+        ("python3 -I scripts/", "true && python3 -I scripts/"),
+        ("./mcp-publisher validate server.json", "/other/mcp-publisher validate server.json"),
+        ("mcp-publisher validate server.json", "mcp-publisher validate server.json\n          true"),
+        ('cd "$work"', 'cd "$RUNNER_TEMP"'),
+        ("TAG_CREATED", "OTHER_FIELD"),
+    ]:
+        assert old in original
+        path.write_bytes(original.replace(old, new, 1).encode())
+        with pytest.raises(mod.ManifestValidationError):
+            mod.validate_oidc_workflow(path)

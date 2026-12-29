@@ -167,6 +167,7 @@ def test_tool_verify_evidence_bundle_unsigned_and_tamper() -> None:
     assert usc["verdict"] == "INTEGRITY_OK_UNSIGNED"
     assert usc["bundle_verdict"] == "PASS_READY_FOR_RELEASE"
     assert usc["signature_verified"] is False
+    assert usc["release_authorized"] is False
     assert usc["exit_code"] == 0
     assert usc["matched_count"] == 8
     assert usc["drift_count"] == 0
@@ -251,6 +252,7 @@ def test_tool_verify_evidence_bundle_pass_hold_and_tamper() -> None:
     assert psc["verdict"] == "PASS_READY_FOR_RELEASE"
     assert psc["bundle_verdict"] == "PASS_READY_FOR_RELEASE"
     assert psc["signature_verified"] is True
+    assert psc["release_authorized"] is False
     assert psc["exit_code"] == 0
     assert psc["matched_count"] == 8
     assert psc["drift_count"] == 0

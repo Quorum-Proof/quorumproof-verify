@@ -249,7 +249,14 @@ def _write_outputs(outputs: Mapping[str, str]) -> None:
     rendered = "".join(
         f"{key}={_sanitize_single_line(value)}\n" for key, value in outputs.items()
     )
-    _write_text_append(out_path, rendered)
+    path = Path(out_path)
+    original = path.stat().st_size if path.exists() else 0
+    try:
+        _write_text_append(out_path, rendered)
+    except (OSError, UnicodeError):
+        if path.is_file():
+            os.truncate(path, original)
+        raise
 
 
 def _format_cents(cents: int) -> str:
@@ -553,9 +560,13 @@ def _emit_result(
         _write_outputs(outputs)
     except (OSError, UnicodeError) as exc:
         err_msg = f"Failed to write GITHUB_OUTPUT: {exc}"
-        action_exit_code, _, report, report_json = _fail_closed_state(
+        action_exit_code, failed_outputs, report, report_json = _fail_closed_state(
             "GITHUB_OUTPUT_WRITE_FAILED", err_msg
         )
+        try:
+            _write_outputs(failed_outputs)
+        except (OSError, UnicodeError):
+            pass
         if summary_written and summary_path:
             try:
                 _write_text_append(
@@ -631,6 +642,13 @@ def run_verification(
         if not isinstance(cli_result, Mapping):
             raise ValueError("Verifier did not return a JSON-compatible object")
         evidence_doc = snapshot.evidence if hasattr(snapshot, "evidence") else None
+        if not isinstance(evidence_doc, Mapping):
+            raise ValueError("Missing verified evidence")
+        calls = evidence_doc.get("llm_calls_in_verdict_path")
+        if type(calls) is not int or calls != 0:
+            raise ValueError("Verified evidence must record zero LLM calls")
+        if "llm_calls_in_verdict_path" not in cli_result:
+            cli_result = dict(cli_result, llm_calls_in_verdict_path=calls)
         raw_checks = evidence_doc.get("checks") if isinstance(evidence_doc, Mapping) else None
         (
             verdict,

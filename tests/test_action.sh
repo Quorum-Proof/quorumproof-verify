@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 FIXTURES_DIR="${REPO_ROOT}/tests/fixtures/action"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
-export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${REPO_ROOT}/src"
 unset QP_BUNDLE_DIR QP_PUBKEY QP_ALLOW_LEGACY_SIG QP_ALLOW_UNSIGNED QP_FAIL_ON_HOLD
 
 TMP_DIR="$(mktemp -d)"
@@ -49,7 +49,7 @@ assert_single_output_regex() {
 }
 
 echo "=== 0. Validate action.yml structure, SHA pinning, and EVERY run step ==="
-"${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
+"${PYTHON_BIN}" -I - "${REPO_ROOT}" <<'PY'
 import importlib.util, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location("validate_mcp_manifests", root / "scripts" / "validate_mcp_manifests.py")
@@ -80,7 +80,7 @@ assert_single_output "${OUT_PASS}" "action_exit_code" "0"
 assert_single_output "${OUT_PASS}" "verifier_exit_code" "0"
 assert_single_output "${OUT_PASS}" "exit_code" "0"
 assert_single_output_regex "${OUT_PASS}" "bundle_sha256" "[0-9a-f]{64}"
-assert_single_output_regex "${OUT_PASS}" "chain_head_sha256" "[0-9a-f]{64}"
+assert_single_output "${OUT_PASS}" "chain_head_sha256" "31415f56ec184a43c51a41a1a48053672eddab1a142d4e86e32fd9b0f3c702db"
 grep -Fq 'PASS_READY_FOR_RELEASE' "${SUM_PASS}"
 grep -Fq 'PCAOB AS 2201' "${SUM_PASS}"
 echo "PASS signed bundle check: OK"
@@ -97,6 +97,7 @@ GITHUB_OUTPUT="${OUT_HOLD}" GITHUB_STEP_SUMMARY="${SUM_HOLD}" \
   QP_FAIL_ON_HOLD="false" \
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py"
 
+assert_single_output "${OUT_HOLD}" "chain_head_sha256" "02126fda31096bf3f2760749719af408d04d7d7fb148524a9e85868f3f57fb76"
 assert_single_output "${OUT_HOLD}" "verdict" "HOLD_REGRESSION_DETECTED"
 assert_single_output "${OUT_HOLD}" "signature_verified" "true"
 assert_single_output "${OUT_HOLD}" "matched_count" "5"
@@ -188,7 +189,7 @@ echo "TAMPERED bundle fail-closed (DIGEST_MISMATCH, exit 3): OK"
 echo "=== 3b. Test TAMPERED bundle with rewritten MANIFEST.sha256 (expect CHECK_HASH_MISMATCH, exit 3) ==="
 REWRITTEN_DIR="${TMP_DIR}/tampered_rewritten_manifest"
 cp -R "${FIXTURES_DIR}/tampered_bundle" "${REWRITTEN_DIR}"
-"${PYTHON_BIN}" - "${REWRITTEN_DIR}" <<'PY'
+"${PYTHON_BIN}" -I - "${REWRITTEN_DIR}" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 lines = []

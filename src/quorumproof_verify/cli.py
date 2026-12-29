@@ -369,7 +369,11 @@ def verify_bundle_snapshot(
         f"Verified {len(entries)} files ({signature}). Verdict {effective_verdict}."
     )
     llm_calls_raw = parsed_evidence.get("llm_calls_in_verdict_path")
-    llm_calls = llm_calls_raw if type(llm_calls_raw) is int else None
+    if "llm_calls_in_verdict_path" in parsed_evidence and (
+        type(llm_calls_raw) is not int or llm_calls_raw < 0
+    ):
+        raise CliError("INVALID_LLM_COUNT", "Expected a nonnegative integer call count", 1)
+    llm_calls = llm_calls_raw
     return VerifiedBundleSnapshot(
         files_verified=len(entries),
         manifest_sha256=sha256_bytes(manifest),

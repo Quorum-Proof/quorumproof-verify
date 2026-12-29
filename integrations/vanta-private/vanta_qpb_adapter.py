@@ -559,6 +559,13 @@ def verify_bundle_offline(
                     "CHECK_TYPE_INVALID",
                     f"Evidence check at index {idx} must have boolean passed and integer delta_cents",
                 )
+            expected = item.get("expected_cents")
+            actual = item.get("actual_cents")
+            if (type(expected) is not int or type(actual) is not int
+                    or actual - expected != delta_val or passed_val != (delta_val == 0)):
+                raise BundleVerificationError(
+                    "CHECK_ARITHMETIC_INVALID", f"Inconsistent evidence check {idx}"
+                )
             if passed_val:
                 computed_matched += 1
             else:
@@ -696,11 +703,15 @@ def _resolve_bound_release_and_environment(
                         f"Bundle {field_name} does not match trusted release map for {req_ref!r}",
                     )
                 matched_anchors += 1
-        if matched_anchors == 0:
+        if matched_anchors == 0 or not any(
+            entry.get(field) for field in ("manifest_sha256", "chain_head_sha256")
+        ):
             raise BundleVerificationError(
                 "RELEASE_MAP_INVALID",
-                f"Trusted release map entry for {req_ref!r} must pin at least one SHA-256 digest",
+                f"Trusted release map entry for {req_ref!r} must pin the manifest or chain-head digest",
             )
+        if verified.authenticated_release_ref and req_ref != verified.authenticated_release_ref:
+            raise BundleVerificationError("RELEASE_REF_MISMATCH", "Authenticated release differs")
         mapped_env = entry.get("environment")
         if mapped_env is not None:
             if not isinstance(mapped_env, str) or not mapped_env.strip():
@@ -709,6 +720,8 @@ def _resolve_bound_release_and_environment(
                     f"Trusted release map entry for {req_ref!r} has invalid environment",
                 )
             bound_env = mapped_env.strip()
+            if verified.authenticated_environment and bound_env != verified.authenticated_environment:
+                raise BundleVerificationError("ENVIRONMENT_MISMATCH", "Authenticated environment differs")
             if req_env and req_env != bound_env:
                 raise BundleVerificationError(
                     "ENVIRONMENT_MISMATCH",
@@ -859,6 +872,8 @@ def build_vanta_custom_resource_payload(
         and verified.matched_checks == verified.total_checks
         and verified.drift_checks == 0
         and len(verified.failed_record_ids) == 0
+        and type(verified.abs_delta_cents) is int and verified.abs_delta_cents == 0
+        and type(verified.net_delta_cents) is int and verified.net_delta_cents == 0
         and zero_llm_calls
     )
     pcaob_compliant = release_approved and zero_llm_calls
@@ -956,7 +971,11 @@ def _extract_allowlisted_diagnostic_id(headers: Any) -> str:
 def _validate_vanta_url(url: str, *, label: str, expected_path: str) -> str:
     if not isinstance(url, str) or not url.strip():
         raise VantaTransportError(f"{label} must be a trusted Vanta https:// URL")
-    parsed = urllib.parse.urlparse(url.strip())
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        port = parsed.port
+    except ValueError:
+        raise VantaTransportError(f"{label} has an invalid host or port") from None
     if parsed.scheme != "https":
         raise VantaTransportError(f"{label} must use https://")
     if parsed.username is not None or parsed.password is not None:
@@ -966,7 +985,7 @@ def _validate_vanta_url(url: str, *, label: str, expected_path: str) -> str:
         raise VantaTransportError(
             f"{label} host {host!r} is not in allowlisted Vanta API hosts"
         )
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         raise VantaTransportError(f"{label} must use standard HTTPS port 443")
     if parsed.query or parsed.fragment:
         raise VantaTransportError(f"{label} must not contain query or fragment components")
@@ -1002,6 +1021,7 @@ def _build_restricted_opener() -> urllib.request.OpenerDirector:
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.HTTPSHandler())
     opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     return opener
 

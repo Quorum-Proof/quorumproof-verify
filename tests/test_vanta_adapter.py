@@ -60,7 +60,10 @@ def _eval_vanta_pass_condition(
     expr: str, record: dict[str, Any], deployment_meta: dict[str, Any]
 ) -> bool:
     """Strictly evaluate a conjunctive Vanta custom test passCondition expression."""
-    env = {**record, **deployment_meta}
+    env = {k: v for k, v in record.items() if k not in {"expectedReleaseRef", "expectedProductionEnvironment"}}
+    for key in ("expectedReleaseRef", "expectedProductionEnvironment"):
+        if key in deployment_meta:
+            env[key] = deployment_meta[key]
 
     def _resolve_operand(token: str) -> tuple[bool, Any]:
         tok = token.strip()
@@ -76,8 +79,8 @@ def _eval_vanta_pass_condition(
             return False, None
         return True, env[tok]
 
-    clauses = [part.strip() for part in expr.split(" AND ") if part.strip()]
-    if not clauses:
+    clauses = [part.strip() for part in expr.split(" AND ")]
+    if not all(clauses):
         return False
     for clause in clauses:
         for op in ("==", "!=", ">"):
@@ -131,6 +134,34 @@ def _make_signed_summary(**overrides: Any) -> adapter.VerifiedBundleSummary:
 
 
 class TestVantaQpbAdapter(unittest.TestCase):
+    def test_binding_and_transport_regressions(self) -> None:
+        from unittest.mock import patch
+        summary = _make_signed_summary(authenticated_release_ref="actual")
+        for label, entry in [
+            ("actual", {"source_snapshot_sha256": summary.source_snapshot_sha256}),
+            ("other", {"manifest_sha256": summary.manifest_sha256}),
+            ("actual", {"manifest_sha256": summary.manifest_sha256, "environment": "other"}),
+        ]:
+            with self.assertRaises(adapter.BundleVerificationError):
+                adapter.build_vanta_custom_resource_payload(summary, release_ref=label,
+                    trusted_release_map={label: entry})
+        for port in ("bad", "99999"):
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter.resolve_vanta_endpoints(token_url=f"https://api.vanta.com:{port}/oauth/token",
+                                                custom_resource_id="demo")
+        for status in (401, 403, 429, 500):
+            with patch.object(urllib.request.HTTPSHandler, "https_open") as send:
+                response = send.return_value
+                response.code = response.status = status
+                response.msg = "error"
+                response.info.return_value = {}
+                with self.assertRaisesRegex(adapter.VantaTransportError, f"HTTP {status}"):
+                    adapter._default_urlopen_transport(urllib.request.Request(adapter.DEFAULT_TOKEN_URL), 1)
+        for key in ("expectedReleaseRef", "expectedProductionEnvironment"):
+            self.assertFalse(_eval_vanta_pass_condition(key + " == 'x'", {key: "x"}, {}))
+        for expr in ("a == true AND ", "a == true AND  AND a == true"):
+            self.assertFalse(_eval_vanta_pass_condition(expr, {"a": True}, {}))
+
     def setUp(self) -> None:
         self.pubkey = FIXTURES_DIR / "demo-pub.pem"
         self.pass_bundle = FIXTURES_DIR / "pass_bundle"
@@ -153,13 +184,13 @@ class TestVantaQpbAdapter(unittest.TestCase):
             "rel-pass-01": {
                 "manifest_sha256": verified.manifest_sha256,
                 "chain_head_sha256": verified.chain_head_sha256,
-                "environment": "production-release-gate",
+                "environment": "synthetic_offline_zero_egress",
             }
         }
         payload = adapter.build_vanta_custom_resource_payload(
             verified,
             release_ref="rel-pass-01",
-            environment="production-release-gate",
+            environment="synthetic_offline_zero_egress",
             trusted_release_map=release_map,
         )
         resource = payload["resources"][0]
@@ -170,7 +201,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertIs(props["sox404ItgcCompliant"], True)
         self.assertIs(props["soc2Cc81Compliant"], True)
         self.assertEqual(props["releaseRef"], "rel-pass-01")
-        self.assertEqual(props["environment"], "production-release-gate")
+        self.assertEqual(props["environment"], "synthetic_offline_zero_egress")
         self.assertEqual(props["driftChecks"], 0)
         self.assertEqual(props["matchedChecks"], 8)
         self.assertEqual(props["failedRecordIds"], [])
@@ -189,7 +220,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
             adapter.build_vanta_custom_resource_payload(
                 verified,
                 release_ref="rel-pass-01",
-                environment="production-release-gate",
+                environment="synthetic_offline_zero_egress",
                 trusted_release_map=bad_manifest_map,
             )
         self.assertEqual(ctx_manifest.exception.code, "RELEASE_REF_MISMATCH")
@@ -204,7 +235,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
             adapter.build_vanta_custom_resource_payload(
                 verified,
                 release_ref="rel-pass-01",
-                environment="production-release-gate",
+                environment="synthetic_offline_zero_egress",
                 trusted_release_map=bad_chain_map,
             )
         self.assertEqual(ctx_chain.exception.code, "RELEASE_REF_MISMATCH")
@@ -617,6 +648,39 @@ class TestVantaQpbAdapter(unittest.TestCase):
             adapter.build_vanta_custom_resource_payload(contradictory_summary)
         self.assertEqual(ctx_build.exception.code, "VERIFIER_OUTPUT_INVALID")
 
+    def test_nonzero_net_or_absolute_delta_blocks_compliance(self) -> None:
+        for net, absolute in ((1, 0), (-1, 1), (0, 2), (True, 0), (0, False)):
+            with self.subTest(net=net, absolute=absolute):
+                summary = _make_signed_summary(net_delta_cents=net, abs_delta_cents=absolute)
+                payload = adapter.build_vanta_custom_resource_payload(summary)
+                props = payload["resources"][0]["customProperties"]
+                for field in ("releaseApproved", "pcaobAs2201Compliant", "sox404ItgcCompliant", "soc2Cc81Compliant"):
+                    self.assertIs(props[field], False, field)
+
+    def test_invalid_arithmetic_rejected_before_approval(self) -> None:
+        import quorumproof_verify.cli as qp_cli
+
+        clean = {"passed": True, "expected_cents": 500, "actual_cents": 500, "delta_cents": 0}
+        for changes in (
+            {"expected_cents": "500"}, {"actual_cents": True},
+            {"actual_cents": 501}, {"actual_cents": 501, "delta_cents": 1},
+            {"actual_cents": 499, "delta_cents": 1}, {"passed": False},
+        ):
+            with self.subTest(changes=changes):
+                evidence = {"llm_calls_in_verdict_path": 0, "checks": [{**clean, **changes}]}
+                snap = qp_cli.VerifiedBundleSnapshot(
+                    files_verified=2, manifest_sha256="a" * 64, chain_head_sha256="b" * 64,
+                    total_checks=1, matched_count=1, drift_count=0, signature_verified=True,
+                    suites_verified=("ed25519",), release_authorized=False,
+                    verdict="PASS_READY_FOR_RELEASE", bundle_verdict="PASS_READY_FOR_RELEASE",
+                    llm_calls_in_verdict_path=0, manifest_bytes=b"",
+                    evidence_bytes=json.dumps(evidence).encode(), message="fixture",
+                )
+                with mock.patch.object(qp_cli, "verify_bundle_snapshot", return_value=snap):
+                    with self.assertRaises(adapter.BundleVerificationError) as ctx:
+                        adapter.verify_bundle_offline(self.pass_bundle, pubkey_path=self.pubkey)
+                self.assertEqual(ctx.exception.code, "CHECK_ARITHMETIC_INVALID")
+
     def test_empty_and_zero_checks_never_approved(self) -> None:
         # Regression test: empty/missing checks and zero total_checks fail closed in
         # verify_bundle_offline and never qualify for releaseApproved in payload construction.
@@ -887,7 +951,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
     def test_unique_id_deterministic_idempotent_and_distinct_per_mapping(self) -> None:
         # Regression test: uniqueId is deterministic/idempotent for identical mappings
         # and distinct across releaseRef, environment, scenario, and full bundle digests.
-        summary = _make_signed_summary()
+        summary = _make_signed_summary(authenticated_environment="")
         release_map = {
             "rel-a": {
                 "manifest_sha256": summary.manifest_sha256,
@@ -940,8 +1004,16 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertNotEqual(id1, id_diff_env)
         self.assertNotEqual(id_diff_ref, id_diff_env)
 
+        identity = dict(scenario=summary.scenario, release_ref="rel-a", environment="staging",
+                        manifest_sha256=summary.manifest_sha256, chain_head_sha256=summary.chain_head_sha256)
+        self.assertEqual(id1, adapter._derive_resource_unique_id(**identity))
+        for field in ("scenario", "manifest_sha256", "chain_head_sha256"):
+            changed = {**identity, field: identity[field][:-1] + "9"}
+            self.assertNotEqual(id1, adapter._derive_resource_unique_id(**changed))
+
         # Two bundles sharing the same first 16 hex chars of both digests still produce distinct IDs
         summary_alt_digest = _make_signed_summary(
+            authenticated_environment="",
             manifest_sha256="a" * 63 + "1",
             chain_head_sha256="b" * 63 + "2",
         )
@@ -1330,6 +1402,11 @@ class TestVantaQpbAdapter(unittest.TestCase):
 
     @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
     def test_cli_dry_run_emits_vanta_private_integration_envelope(self) -> None:
+        from unittest.mock import patch
+        filtered = {k: v for k, v in os.environ.items() if not k.startswith("VANTA_")}
+        guard = patch.dict(os.environ, filtered, clear=True)
+        guard.start()
+        self.addCleanup(guard.stop)
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = adapter.main(

@@ -30,6 +30,8 @@ jobs:
       contents: read
     env:
       MCP_PUBLISHER_VERSION: v1.8.16
+    outputs:
+      manifest_digest: ${{ steps.validated.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +49,7 @@ jobs:
           set -euo pipefail
           python3 -I - "${GITHUB_REF}" <<'PY'
           import json
+          import ipaddress
           import pathlib
           import re
           import sys
@@ -80,6 +83,7 @@ jobs:
                       if not rem.startswith(":"):
                           raise ValueError(f"Malformed OCI registry port: {registry!r}")
                       port_str = rem[1:]
+                  ipaddress.IPv6Address(host[1:-1])
                   if not IPV6_HOST_RE.fullmatch(host):
                       raise ValueError(f"Invalid IPv6 OCI registry host: {registry!r}")
               else:
@@ -194,6 +198,8 @@ jobs:
       - name: Download and verify mcp-publisher CLI via SHA-256 and Sigstore
         run: |
           set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/mcp-tool.XXXXXXXX")"
+          cd "$work"
           os="$(uname -s | tr '[:upper:]' '[:lower:]')"
           arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
           archive="mcp-publisher_${os}_${arch}.tar.gz"
@@ -220,11 +226,14 @@ jobs:
 
           tar -xzf "${archive}" mcp-publisher
           chmod +x ./mcp-publisher
+          mv -T ./mcp-publisher "$GITHUB_WORKSPACE/mcp-publisher"
 
       - name: Validate server.json with mcp-publisher
+        id: validated
         run: |
           set -euo pipefail
           ./mcp-publisher validate server.json
+          printf 'digest=%s\n' "$(sha256sum server.json | cut -c1-64)" >> "$GITHUB_OUTPUT"
 
       - name: Upload validated server.json artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -233,8 +242,33 @@ jobs:
           path: server.json
           if-no-files-found: error
 
+  release-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Require a protected release tag and CI on the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_CREATED: ${{ github.event.created }}
+          TAG_DELETED: ${{ github.event.deleted }}
+          TAG_PROTECTED: ${{ github.ref_protected }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == true ]]; then exit 0; fi
+          [[ "$GITHUB_REF" == refs/tags/v* && "$TAG_PROTECTED" == true ]]
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$TAG_CREATED" == true && "$TAG_DELETED" == false ]]
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == false ]]
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" |
+            jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+
   publish:
-    needs: validate
+    needs: [validate, release-check]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -256,6 +290,8 @@ jobs:
       - name: Download and verify mcp-publisher CLI via SHA-256 and Sigstore
         run: |
           set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/mcp-tool.XXXXXXXX")"
+          cd "$work"
           os="$(uname -s | tr '[:upper:]' '[:lower:]')"
           arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
           archive="mcp-publisher_${os}_${arch}.tar.gz"
@@ -282,10 +318,15 @@ jobs:
 
           tar -xzf "${archive}" mcp-publisher
           chmod +x ./mcp-publisher
+          mv -T ./mcp-publisher "$GITHUB_WORKSPACE/mcp-publisher"
 
       - name: Re-validate artifact manifest with mcp-publisher
+        env:
+          VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
         run: |
           set -euo pipefail
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
           ./mcp-publisher validate validated-manifest/server.json
 
       - name: Authenticate via GitHub Actions OIDC (bypasses org OAuth bug #1468)

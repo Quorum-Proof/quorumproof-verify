@@ -85,6 +85,23 @@ runs:
       run: |
         set -euo pipefail
         PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}[cryptography]}"
+        # pip runs from a clean directory. Anchor local inputs before changing
+        # directories, preserving drive/UNC paths, URIs and named requirements.
+        case "$PKG_SPEC" in
+          /*|[a-zA-Z]:/*|[a-zA-Z]:\\*|\\\\*|*://*|file:*|*" @ "*) ;;
+          *)
+            # Use the filename alone for classification, but pass the original
+            # extras suffix as part of the single quoted argument to pip.
+            local_name="${PKG_SPEC%%\[*}"
+            case "$local_name" in
+              .|..|*/*|*\\*|*.whl|*.tar.gz|*.zip)
+                PKG_SPEC="$PWD/${PKG_SPEC//\\//}" ;;
+              *)
+                if [[ -d "$local_name" && "$PKG_SPEC" != *[=\<\>\!\~]* ]]; then
+                  PKG_SPEC="$PWD/$PKG_SPEC"
+                fi ;;
+            esac ;;
+        esac
         TRUSTED_ROOT="${RUNNER_TEMP:-/tmp}"
         VENV_DIR="$(mktemp -d "${TRUSTED_ROOT}/qp-verify-venv.XXXXXX")"
         IS_WINDOWS=false
@@ -141,10 +158,12 @@ runs:
         BUNDLE_ARG="${QP_BUNDLE_DIR}"
         if [[ -n "${QP_BUNDLE_DIR//[[:space:]]}" ]]; then
           BUNDLE_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; p = sys.argv[1]; sys.stdout.write(p if p.startswith("~") else os.path.abspath(p))' "${QP_BUNDLE_DIR}")"
+          BUNDLE_ARG="${BUNDLE_ARG%$'\r'}"
         fi
         PUBKEY_ARG="${QP_PUBKEY}"
         if [[ -n "${QP_PUBKEY//[[:space:]]}" ]]; then
           PUBKEY_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; p = sys.argv[1]; sys.stdout.write(p if p.startswith("~") else os.path.abspath(p))' "${QP_PUBKEY}")"
+          PUBKEY_ARG="${PUBKEY_ARG%$'\r'}"
         fi
         cd "${RUNNER_TEMP:-/tmp}"
         QP_BUNDLE_DIR="${BUNDLE_ARG}" QP_PUBKEY="${PUBKEY_ARG}" \

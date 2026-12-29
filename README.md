@@ -139,6 +139,8 @@ Run offline SHA-256 and Ed25519 evidence bundle verification in CI (Linux, macOS
 
 **Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which can require network access unless Python and wheels are cached or supplied via `package-source`.
 
+Provision the trusted signer public key independently in a read-only runner location. Keep it outside the pull request checkout and the evidence bundle.
+
 Standard CI usage:
 
 ```yaml
@@ -146,19 +148,19 @@ Standard CI usage:
 - uses: Quorum-Proof/quorumproof-verify@b72209bbf934eb25308000aa7ee25ca2d9f0ba11 # v1
   with:
     bundle-dir: ./release-evidence
-    pubkey: ./keys/release-signer-ed25519.pem
+    pubkey: /opt/trusted/release-signer-ed25519.pem
     fail-on-hold: 'true'
 ```
 
 Disconnected / air-gapped runner usage (zero network access during the job):
 
-Preinstall `quorumproof-verify` and `cryptography` into the runner environment visible to isolated `python3 -I` (or `python -I` on Windows) during runner image build (for example from a local wheelhouse or `python3 -I -m pip install "quorumproof-verify[cryptography] @ git+https://github.com/Quorum-Proof/quorumproof-verify.git"`), then set `skip-install: 'true'`:
+Preinstall `quorumproof-verify` and `cryptography` into the runner environment visible to isolated `python3 -I` (or `python -I` on Windows) during runner image build (for example from a local wheelhouse or `python3 -I -m pip install "quorumproof-verify[cryptography] @ git+https://github.com/Quorum-Proof/quorumproof-verify.git@b72209bbf934eb25308000aa7ee25ca2d9f0ba11"`), then set `skip-install: 'true'`:
 
 ```yaml
 - uses: Quorum-Proof/quorumproof-verify@b72209bbf934eb25308000aa7ee25ca2d9f0ba11 # v1
   with:
     bundle-dir: ./release-evidence
-    pubkey: ./keys/release-signer-ed25519.pem
+    pubkey: /opt/trusted/release-signer-ed25519.pem
     fail-on-hold: 'true'
     skip-install: 'true'
 ```

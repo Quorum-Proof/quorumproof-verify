@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -52,7 +53,7 @@ def _load_validator():
 def _assert_unique_output(out_text: str, key: str, expected: str) -> None:
     """Assert GITHUB_OUTPUT contains exactly one complete LF-delimited record for key."""
     lines = [line for line in out_text.split("\n") if line != ""]
-    matches = [line for line in lines if line.startswith(f"{key}=")]
+    matches = [line for line in lines if line.startswith((f"{key}=", f"{key}<<"))]
     assert matches == [f"{key}={expected}"], f"Expected single {key}={expected!r}, got {matches!r}"
 
 
@@ -151,7 +152,7 @@ def test_isolated_mode_ignores_checkout_local_shadow_modules(tmp_path: Path) -> 
     assert 'cd "${RUNNER_TEMP:-/tmp}"' in run_steps[1]
 
     # Control check: without -I, CWD shadowing DOES execute hostile pip.py.
-    env = dict(os.environ)
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR") if k in os.environ}
     env["PYTHONPATH"] = str(hostile_checkout)
     unisolated = subprocess.run(
         [sys.executable, "-c", "import pip"],
@@ -329,12 +330,42 @@ def test_runner_rejects_malformed_verdicts_checks_and_nonboolean_signature(tmp_p
     class _FakeSnap:
         def __init__(self, payload: dict[str, Any], checks: Any) -> None:
             self._payload = payload
-            self.evidence = {"checks": checks} if checks is not None else {}
+            self.evidence = {"llm_calls_in_verdict_path": 0}
+            if checks is not None:
+                self.evidence["checks"] = checks
 
         def to_cli_result(self) -> dict[str, Any]:
             return dict(self._payload)
 
-    for payload, checks, key_arg, allow_unsigned in bad_variants:
+    # Verify each intended diagnostic, so an earlier unrelated failure cannot
+    # turn this entire table green without exercising its validation branches.
+    expected_errors = [
+        "Unsupported or missing verifier verdict",
+        "Unsupported or missing verifier verdict",
+        "signature_verified must be a JSON boolean",
+        "signature_verified must be a JSON boolean",
+        "Verified manifest_sha256 is missing or malformed",
+        "Verified checks list must be a non-empty list",
+        "Verified checks list must be a non-empty list",
+        "Verified check ledger counts",
+        "must have a boolean 'passed' field",
+        "must have a boolean 'passed' field",
+        "must be a mapping",
+        "missing or non-integer 'expected_cents'",
+        "missing or non-integer 'expected_cents'",
+        "missing or non-integer 'delta_cents'",
+        "missing or non-string 'check_id'",
+        "has inconsistent delta_cents",
+        "has passed/delta_cents mismatch",
+        "Verifier bundle_verdict",
+        "llm_calls_in_verdict_path must be integer 0",
+        "Trusted pubkey was supplied",
+        "No trusted pubkey was supplied",
+    ]
+    validate = Mock(wraps=runner._validate_verified_result)
+    monkeypatch.setattr(runner, "_validate_verified_result", validate)
+    for (payload, checks, key_arg, allow_unsigned), expected in zip(bad_variants, expected_errors, strict=True):
+        validate.reset_mock()
         monkeypatch.setattr(qp_cli, "verify_bundle_snapshot", lambda *a, _p=payload, _c=checks, **kw: _FakeSnap(_p, _c))
         rc, rep = runner.run_verification(
             FIXTURES / "pass_bundle",
@@ -342,12 +373,53 @@ def test_runner_rejects_malformed_verdicts_checks_and_nonboolean_signature(tmp_p
             fail_on_hold=False,
             allow_unsigned=allow_unsigned,
         )
+        validate.assert_called_once_with(payload, checks=checks, expect_signature=key_arg is not None)
+        assert expected in rep["message"], rep
         assert rc == 3, f"Expected exit 3 for payload={payload!r}, checks={checks!r}"
         assert rep["action_exit_code"] == 3
         assert rep["verifier_exit_code"] == 3
         assert rep["verdict"] == "TAMPER_OR_INVALID"
         assert rep["signature_verified"] is False
         assert rep["error"] == "VERIFIER_OUTPUT_INVALID"
+
+
+@pytest.mark.parametrize(
+    "evidence_fields, result_fields, expected",
+    [
+        ({}, {"llm_calls_in_verdict_path": 0}, "Verified evidence must record zero LLM calls"),
+        ({}, {}, "Verified evidence must record zero LLM calls"),
+        ({"llm_calls_in_verdict_path": False}, {"llm_calls_in_verdict_path": 0}, "Verified evidence must record zero LLM calls"),
+        ({"llm_calls_in_verdict_path": 1}, {"llm_calls_in_verdict_path": 0}, "Verified evidence must record zero LLM calls"),
+        ({"llm_calls_in_verdict_path": 0}, {"llm_calls_in_verdict_path": 1}, "llm_calls_in_verdict_path must be integer 0"),
+        ({"llm_calls_in_verdict_path": 0}, {"llm_calls_in_verdict_path": False}, "llm_calls_in_verdict_path must be integer 0"),
+        ({"llm_calls_in_verdict_path": 0}, {}, None),
+        ({"llm_calls_in_verdict_path": 0}, {"llm_calls_in_verdict_path": 0}, None),
+    ],
+)
+def test_runner_requires_zero_calls_in_verified_evidence(monkeypatch, evidence_fields, result_fields, expected):
+    import quorumproof_verify.cli as qp_cli
+
+    runner = _load_runner()
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    snap = Mock()
+    snap.evidence = {"checks": [_valid_check()], **evidence_fields}
+    snap.to_cli_result.return_value = {
+        "verdict": "PASS_READY_FOR_RELEASE",
+        "bundle_verdict": "PASS_READY_FOR_RELEASE",
+        "signature_verified": True,
+        "manifest_sha256": "a" * 64,
+        "chain_head_sha256": "b" * 64,
+        "total_checks": 1, "matched_count": 1, "drift_count": 0,
+        **result_fields,
+    }
+    monkeypatch.setattr(qp_cli, "verify_bundle_snapshot", lambda *args, **kwargs: snap)
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", pubkey=FIXTURES / "demo-pub.pem")
+    if expected is None:
+        assert rc == 0 and report["verdict"] == "PASS_READY_FOR_RELEASE"
+    else:
+        assert rc == 3 and report["error"] == "VERIFIER_OUTPUT_INVALID"
+        assert report["message"] == expected
 
 
 def test_runner_no_toctou_reopen_after_verification(tmp_path: Path, monkeypatch) -> None:
@@ -809,3 +881,20 @@ def test_action_runner_pass_hold_tamper_wrong_key_and_unsigned(tmp_path: Path, m
     assert rc_unsigned == 0
     assert rep_unsigned["verdict"] == "INTEGRITY_OK_UNSIGNED"
     assert rep_unsigned["signature_verified"] is False
+
+def test_output_rollback_and_duplicate_formats(tmp_path, monkeypatch):
+    import pytest
+    with pytest.raises(AssertionError):
+        _assert_unique_output("key=x\nkey<<END\nx\nEND\n", "key", "x")
+    mod = _load_module("qp_write_probe", ROOT / "scripts" / "run_verify.py")
+    path = tmp_path / "result"
+    path.write_bytes(b"before=keep\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+    def partial(target, text):
+        with open(target, "ab") as stream:
+            stream.write(text.encode()[:5])
+        raise OSError("interrupted")
+    monkeypatch.setattr(mod, "_write_text_append", partial)
+    with pytest.raises(OSError):
+        mod._write_outputs({"test": "yes"})
+    assert path.read_bytes() == b"before=keep\n"

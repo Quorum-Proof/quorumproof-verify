@@ -102,6 +102,7 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             server_path = work / "server.json"
             server_path.write_text(orig_server_text, encoding="utf-8")
 
+            original_bytes = server_path.read_bytes()
             env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
             env["GITHUB_REF"] = git_ref
             proc = subprocess.run(
@@ -113,6 +114,8 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
                 text=True,
                 check=False,
             )
+            if proc.returncode != 0:
+                self.assertEqual(server_path.read_bytes(), original_bytes)
             after_text = server_path.read_text(encoding="utf-8")
             after_doc = json.loads(after_text)
             if proc.returncode == 0 and include_oci:
@@ -194,9 +197,11 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         ):
             proc_bad, doc_bad, orig_bad = self._run_sync_step(
                 git_ref=bad_ref,
-                pyproject_version="1.2.3",
+                pyproject_version=bad_ref.removeprefix("refs/tags/v") if bad_ref.startswith("refs/tags/v") else "1.2.3",
             )
             self.assertNotEqual(proc_bad.returncode, 0, f"Expected failure for ref {bad_ref!r}")
+            if bad_ref in ("refs/tags/v1.2", "refs/tags/v01.0.0"):
+                self.assertIn("not valid SemVer", proc_bad.stderr)
             self.assertEqual(json.dumps(doc_bad, indent=2) + "\n", orig_bad)
 
         # Build metadata '+' is valid SemVer but invalid as an OCI tag.
@@ -266,6 +271,7 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             "   ",
             "ghcr.io/quorum-proof/quorumproof-verify:",
             "registry.example:5000/team/image:",
+            "[1:2:3]/team/image",
             "registry.example:abc/team/image",
             "registry.example:0/team/image",
             "registry.example:05000/team/image",
@@ -311,6 +317,81 @@ class TestCompositeActionAndCiWorkflow(unittest.TestCase):
         self.assertEqual(self.action["inputs"]["allow-unsigned"]["default"], "false")
         _, verify_step = _find_step(self.action["runs"]["steps"], step_id="verify")
         self.assertEqual(verify_step["env"].get("QP_ALLOW_UNSIGNED"), "${{ inputs.allow-unsigned }}")
+
+    def test_action_package_source_reaches_pip_as_one_resolved_argument(self) -> None:
+        if BASH_BIN is None:
+            self.skipTest("Shell fixture requires Bash on POSIX")
+        _, install = _find_step(self.action["runs"]["steps"], step_id="install")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "workspace with spaces"
+            (work / "local package").mkdir(parents=True)
+            (work / "subdir").mkdir()
+            (work / "dist").mkdir()
+            (work / "dist" / "wheel.whl").touch()
+            runner_temp = root / "temp"
+            runner_temp.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            # Run the real installation script. Stand in solely for venv and pip,
+            # capturing the actual argument and working directory without network I/O.
+            for name in ("python", "python3"):
+                _make_executable(
+                    fake_bin / name,
+                    r'''#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == -I && "$2" == -m && "$3" == venv ]] || exit 11
+dst="$4/bin/python"
+if [[ "$RUNNER_OS" == Windows ]]; then dst="$4/Scripts/python.exe"; fi
+mkdir -p "$(dirname "$dst")"
+cat > "$dst" <<'PYTHON'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" == 8 && "$1" == -I && "$2" == -m && "$3" == pip && "$4" == install ]] || exit 12
+printf '%s\n%s' "$PWD" "$8" > "$CAPTURE"
+PYTHON
+chmod +x "$dst"
+''',
+                )
+            capture = root / "received"
+            env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_ACTION_PATH": str(root / "installed-action"),
+                "GITHUB_OUTPUT": str(root / "gh-output"),
+                "CAPTURE": str(capture),
+            }
+            cases = [
+                ("Linux", "subdir", f"{work}/subdir"),
+                ("Linux", "local package[cryptography]", f"{work}/local package[cryptography]"),
+                ("Linux", ".[cryptography]", f"{work}/.[cryptography]"),
+                ("Linux", "dist/wheel.whl", f"{work}/dist/wheel.whl"),
+                ("Linux", "dist/wheel.whl[extras]", f"{work}/dist/wheel.whl[extras]"),
+                ("Linux", "demo.whl[foo,bar]", f"{work}/demo.whl[foo,bar]"),
+                ("Windows", r"dist\wheel.whl[extras]", f"{work}/dist/wheel.whl[extras]"),
+                ("Windows", r".\subdir[extras]", f"{work}/./subdir[extras]"),
+            ]
+            for absolute in (
+                r"C:\build dir\demo.whl", r"D:\dist\demo.whl[extra]", "E:/tool[crypto]",
+                r"\\build\artifacts\demo.whl", "//build/artifacts/demo.whl", "/opt/pkg.whl[extra]",
+            ):
+                cases.append(("Windows", absolute, absolute))
+            for spec in (
+                "demo", "demo[crypto]>=1.2", "pkg @ file:///wheels/pkg.whl",
+                "git+https://example.invalid/org/pkg.git@v1", "https://example.invalid/wheel.whl",
+                "pkg[crypto] @ https://example.invalid/demo.whl", "file:./local.whl",
+            ):
+                cases.append(("Linux", spec, spec))
+            for runner, source, expected in cases:
+                with self.subTest(runner=runner, source=source):
+                    capture.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        [BASH_BIN, "-c", install["run"]], cwd=work,
+                        env={**env, "RUNNER_OS": runner, "QP_PACKAGE_SOURCE": source},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(capture.read_text(encoding="utf-8"), f"{runner_temp}\n{expected}")
 
     def test_action_install_step_resolves_windows_and_posix_venv_interpreters(self) -> None:
         if BASH_BIN is None:
@@ -462,7 +543,7 @@ exit 98
             )
             _make_executable(
                 fake_bin / "python",
-                f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
+                f'#!/usr/bin/env bash\nif [[ "$2" == "-c" ]]; then "{sys.executable}" "$@" || exit $?; printf "\\\\r\\\\n"; else exec "{sys.executable}" "$@"; fi\n',
             )
             (action_dir / "scripts" / "run_verify.py").write_text(
                 f"""import json, os, pathlib
@@ -523,6 +604,8 @@ pathlib.Path({str(capture_path)!r}).write_text(
 
     def test_ci_yml_permissions_pinning_windows_self_test_and_hold_blocking(self) -> None:
         self.assertEqual(self.ci.get("permissions"), {"contents": "read"})
+        for job in self.ci["jobs"].values():
+            self.assertEqual(job.get("permissions", self.ci["permissions"]), {"contents": "read"})
 
         # All external actions in ci.yml must remain 40-char SHA pinned.
         uses_refs = self.validator._collect_uses_refs(self.ci["jobs"])
@@ -546,12 +629,15 @@ pathlib.Path({str(capture_path)!r}).write_text(
         _, hold_allow = _find_step(steps, step_id="verify-hold")
         self.assertEqual(hold_allow["with"]["fail-on-hold"], "false")
 
-        _, hold_block = _find_step(steps, step_id="verify-hold-block")
+        block_index, hold_block = _find_step(steps, step_id="verify-hold-block")
         self.assertEqual(hold_block["with"]["fail-on-hold"], "true")
         self.assertEqual(hold_block["with"]["bundle-dir"], "tests/fixtures/action/hold_bundle")
         self.assertIs(hold_block.get("continue-on-error"), True)
 
-        _, assert_step = _find_step(steps, name="Assert composite action outputs")
+        assert_index, assert_step = _find_step(steps, name="Assert composite action outputs")
+        self.assertGreater(assert_index, block_index)
+        self.assertNotIn("if", assert_step)
+        self.assertFalse(assert_step.get("continue-on-error", False))
         self.assertEqual(assert_step.get("shell"), "bash")
         assert_env = assert_step["env"]
         self.assertEqual(assert_env["HOLD_BLOCK_OUTCOME"], "${{ steps.verify-hold-block.outcome }}")
@@ -561,6 +647,7 @@ pathlib.Path({str(capture_path)!r}).write_text(
         self.assertIn('test "${HOLD_BLOCK_OUTCOME}" = "failure"', assert_run)
         self.assertIn('test "${HOLD_BLOCK_ACTION_RC}" = "2"', assert_run)
         self.assertIn('test "${HOLD_BLOCK_VERIFIER_RC}" = "0"', assert_run)
+        self.assertEqual(assert_env["HOLD_BLOCK_EXIT_RC"], "${{ steps.verify-hold-block.outputs.exit_code }}")
         self.assertIn('test "${HOLD_BLOCK_EXIT_RC}" = "2"', assert_run)
 
         # Pre-install step must also run under bash for cross-platform matrix compatibility.

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -387,7 +389,7 @@ def _parse_yaml_stdlib(text: str) -> Any:
         if style == "|":
             content = "\n".join(block_lines)
         else:
-            content = " ".join(ln.strip(" \t") for ln in block_lines)
+            raise ManifestValidationError("Folded YAML scalars are unsupported. Use literal blocks.")
         if chomp != "-" and block_lines:
             content += "\n"
         return content, i
@@ -560,10 +562,10 @@ def _parse_yaml_stdlib(text: str) -> Any:
         return None
     if _is_yaml_doc_marker(raw_lines[start_idx], "..."):
         tail = _next_meaningful(start_idx + 1)
-        _require(
-            tail >= n,
-            f"Unexpected trailing YAML content after '...' at line {tail + 1}: {raw_lines[tail]!r}",
-        )
+        if tail < n:
+            raise ManifestValidationError(
+                f"Unexpected trailing YAML content after '...' at line {tail + 1}: {raw_lines[tail]!r}"
+            )
         return None
 
     parsed, end_idx = _parse_block(start_idx, 0)
@@ -593,7 +595,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _load_json(path: Path) -> Any:
     try:
         return json.loads(
-            path.read_text(encoding="utf-8"),
+            path.read_bytes().decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
         )
     except ManifestValidationError as exc:
@@ -614,6 +616,10 @@ def _validate_oci_registry(registry: str, context: str) -> None:
         if rem:
             _require(rem.startswith(":"), f"{context}: malformed OCI registry port {registry!r}")
             port_str = rem[1:]
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError as exc:
+            raise ManifestValidationError(f"{context}: invalid IPv6 OCI registry host") from exc
         _require(bool(IPV6_HOST_RE.fullmatch(host)), f"{context}: invalid IPv6 OCI registry host {registry!r}")
     else:
         _require(registry.count(":") <= 1, f"{context}: malformed OCI registry {registry!r}")
@@ -767,6 +773,8 @@ def validate_official_server_json(path: Path, expect_packages: bool = True) -> N
     if expect_packages:
         packages = doc.get("packages")
         _require(isinstance(packages, list) and len(packages) >= 2, f"{path}: expected pypi + oci packages")
+        _require(all(isinstance(pkg, dict) and pkg.get("registryType") in ("pypi", "oci")
+                     for pkg in packages), f"{path}: package registryType must be pypi or oci")
         reg_types = {pkg.get("registryType") for pkg in packages if isinstance(pkg, dict)}
         _require({"pypi", "oci"}.issubset(reg_types), f"{path}: packages must include pypi and oci")
         for pkg in packages:
@@ -1032,7 +1040,7 @@ def _eval_gha_publish_ast(node: Any, env: Mapping[str, str]) -> bool:
     if kind == "NOT":
         return not _eval_gha_publish_ast(node[1], env)
     if kind == "SUCCESS":
-        return True
+        return env.get("dependency", "success") == "success"
     if kind == "STARTS_WITH":
         # GitHub Actions startsWith() is case-insensitive, so evaluate case-insensitively
         # to guarantee we never underestimate what can match.
@@ -1046,6 +1054,16 @@ def _eval_gha_publish_ast(node: Any, env: Mapping[str, str]) -> bool:
 
 def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
     ast_root = _parse_gha_publish_expr(pub_if, path)
+
+    def requires_tag(node: Any) -> bool:
+        if node[0] == "OR":
+            return requires_tag(node[1]) and requires_tag(node[2])
+        if node[0] == "AND":
+            return requires_tag(node[1]) or requires_tag(node[2])
+        return node == ("STARTS_WITH", "github.ref", "refs/tags/v")
+
+    _require(requires_tag(ast_root), f"{path}: publish job condition requires an explicit version tag on every path")
+    explicit_status = bool(re.search(r"\bsuccess\s*\(", pub_if, re.I))
     refs = (
         "refs/tags/v0.1.0",
         "refs/tags/v1.2.3-rc.1",
@@ -1079,6 +1097,10 @@ def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
                     "inputs.dry_run": dry_run,
                     "github.event.inputs.dry_run": dry_run,
                 }
+                if explicit_status:
+                    for state in ("failure", "skipped", "cancelled"):
+                        _require(not _eval_gha_publish_ast(ast_root, {**env, "dependency": state}),
+                                 f"{path}: publish job condition allows an unsuccessful dependency")
                 actual = _eval_gha_publish_ast(ast_root, env)
                 authorized = is_v_tag and (
                     event == "push" or (event == "workflow_dispatch" and dry_run == "false")
@@ -1383,7 +1405,7 @@ def _parse_shell_statements(script: str, context: str) -> tuple[list[_ShellState
             else:
                 cur_list.append((chunk, op))
                 seq_parts.append(("", ""))  # marker flushed below
-                list_has_or = any(item_op == "||" for _, item_op in cur_list)
+                list_has_or = any(item_op in ("||", "&&") for _, item_op in cur_list)
                 list_background = op == "&"
                 # Rejoin redirected fragments where item_op == "" before last element
                 merged_items: list[tuple[str, str]] = []
@@ -1550,24 +1572,11 @@ def _extract_sha256sum_archive(stmt: _ShellStatement) -> str | None:
     if len(stmt.stages) != 2:
         return None
     producer, checker = stmt.stages
-    if len(checker) < 3 or checker[0] != "sha256sum":
+    if tuple(checker) != ("sha256sum", "-c", "-"):
         return None
-    if checker[1] not in ("-c", "--check") or checker[2] != "-":
+    if tuple(producer) != ("printf", r"%s  %s\n", "${expected_sha256}", "${archive}"):
         return None
-    if not producer:
-        return None
-    if producer[0] == "printf" and len(producer) >= 4:
-        # printf '%s  %s\n' "${expected_sha256}" "${archive}"
-        checksum_arg = producer[-2].strip()
-        archive_arg = producer[-1].strip()
-        if checksum_arg and archive_arg:
-            return _normalize_shell_var_ref(archive_arg)
-    if producer[0] == "echo" and len(producer) >= 2:
-        payload = " ".join(producer[1:]).strip()
-        parts = payload.split()
-        if len(parts) == 2:
-            return _normalize_shell_var_ref(parts[1])
-    return None
+    return "${archive}"
 
 
 def _extract_cosign_verify_blob(
@@ -1808,31 +1817,25 @@ def _validate_publisher_verification_step(
             )
 
     _require_strict_shell_options(stmts, min(sha_idx, cosign_idx), path, f"{job_name} verification step")
+    # Treat this procedure as a single reviewed release unit, including all platform
+    # checksums, isolated directory, archive identity, extraction and binary path.
+    approved = {"v1.8.16": "d11e2975bd087e51df84fe803338c55123c23c930e5c8ddd082e3af3a546a1b3"}
+    _require(hashlib.sha256(step_map["run"].encode()).hexdigest() == approved.get(expected_version),
+             f"{path}: {job_name} publisher verification procedure differs from reviewed version")
 
 
 def _is_local_validator_cmd(stmt: _ShellStatement) -> bool:
     if len(stmt.stages) != 1 or stmt.in_control_flow or stmt.suppressed:
         return False
     argv = stmt.stages[0]
-    if len(argv) < 3 or argv[0] not in ("python3", "python"):
-        return False
-    script_positions = [
-        i for i, tok in enumerate(argv[1:], start=1) if Path(tok).as_posix() == "scripts/validate_mcp_manifests.py"
-    ]
-    if not script_positions:
-        return False
-    script_idx = script_positions[0]
-    return any(
-        tok.startswith("-") and not tok.startswith("--") and "I" in tok[1:]
-        for tok in argv[1:script_idx]
-    )
+    return tuple(argv) == ("python3", "-I", "scripts/validate_mcp_manifests.py")
 
 
 def _match_publisher_subcmd(stmt: _ShellStatement, subcmd: str, expected_arg: str | None = None) -> bool:
     if len(stmt.stages) != 1:
         return False
     argv = stmt.stages[0]
-    if len(argv) < 2 or Path(argv[0]).name != "mcp-publisher" or argv[1] != subcmd:
+    if len(argv) < 2 or argv[0] != "./mcp-publisher" or argv[1] != subcmd:
         return False
     if expected_arg is None:
         return True
@@ -1902,7 +1905,7 @@ def _require_safe_defaults(container: Mapping[str, Any], path: Path, context: st
 
 
 def validate_oidc_workflow(path: Path) -> None:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_bytes().decode("utf-8")
     doc = parse_yaml_safe(text)
     _require(isinstance(doc, dict), f"{path}: workflow root must be a YAML mapping")
     _require_safe_defaults(doc, path, "workflow")
@@ -1929,6 +1932,10 @@ def validate_oidc_workflow(path: Path) -> None:
             _require(isinstance(wd_cfg, dict), f"{path}: on.workflow_dispatch must be a mapping")
             wd_inputs = wd_cfg.get("inputs")
             _require(isinstance(wd_inputs, dict) and isinstance(wd_inputs.get("dry_run"), dict), f"{path}: workflow_dispatch must define dry_run input")
+            _require(wd_inputs["dry_run"].get("type") == "choice"
+                     and wd_inputs["dry_run"].get("options") == ["true", "false"]
+                     and wd_inputs["dry_run"].get("default") == "true",
+                     f"{path}: dry_run must be a string choice with a safe default")
             _require(
                 wd_inputs["dry_run"].get("default") in ("true", True),
                 f"{path}: workflow_dispatch dry_run input must default to 'true'",
@@ -1965,7 +1972,8 @@ def validate_oidc_workflow(path: Path) -> None:
                     "id-token" not in j_perms,
                     f"{path}: non-publishing job {job_name!r} must not request id-token permission",
                 )
-                unexpected_scopes = set(j_perms.keys()) - APPROVED_NON_PUBLISH_PERM_SCOPES
+                allowed = {"actions"} if job_name == "release-check" else APPROVED_NON_PUBLISH_PERM_SCOPES
+                unexpected_scopes = set(j_perms.keys()) - allowed
                 _require(
                     not unexpected_scopes,
                     f"{path}: non-publishing job {job_name!r} requests disallowed permission scopes {sorted(unexpected_scopes)}",
@@ -2337,6 +2345,26 @@ def validate_oidc_workflow(path: Path) -> None:
         f"{path}: ./mcp-publisher publish must run after OIDC login",
     )
 
+    # Only the reviewed gate can authorize an exact, protected release. Bind the
+    # final verified bytes and upload directly, with no intervening action or shell.
+    def digest(value: Any) -> str:
+        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    _require(needs_list == ["validate", "release-check"] and
+             digest(jobs.get("release-check")) == "e98ad551671821baf2d5a2791ecb36bcf4db29cd629c16cad241d8c4b4a7cc55",
+             f"{path}: exact commit CI and protected release tag gate required")
+    _require(val_publisher_validate_idx == val_verify_extract_idx + 1
+             and val_upload_idx == val_publisher_validate_idx + 1
+             and val_upload_idx == len(val_steps) - 1
+             and pub_validate_idx == pub_verify_extract_idx + 1
+             and pub_login_idx == pub_validate_idx + 1
+             and pub_publish_idx == pub_login_idx + 1
+             and pub_publish_idx == len(pub_steps) - 1
+             and digest([val_steps[-2:], val_job.get("outputs"), pub_steps[-3:]])
+                 == "19cb18be3f2cf8d4a5269dea38b4e9b32e503639ec8d8311b5c44962a2eee9f7",
+             f"{path}: validation, digest binding and publication must match the reviewed sequence")
+
     # 6. Disallow static token references in parsed non-comment workflow values.
     static_hits = _walk_values_for_tokens(doc, ("GITHUB_TOKEN", "NPM_TOKEN"))
     _require(not static_hits, f"{path}: unexpected static token reference {static_hits!r}")
@@ -2631,7 +2659,7 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
 
 
 def validate_docker_server_yaml(server_yaml: Path) -> None:
-    doc = parse_yaml_safe(server_yaml.read_text(encoding="utf-8"))
+    doc = parse_yaml_safe(server_yaml.read_bytes().decode("utf-8"))
     _require(isinstance(doc, dict), f"{server_yaml}: root must be a YAML mapping")
     _require(doc.get("name") == "quorumproof-verify", f"{server_yaml}: name must be 'quorumproof-verify'")
     _require(doc.get("image") == "mcp/quorumproof-verify", f"{server_yaml}: image must be 'mcp/quorumproof-verify'")
@@ -2694,7 +2722,7 @@ def validate_docker_server_yaml(server_yaml: Path) -> None:
 
 def validate_action_yml(action_yml: Path) -> None:
     """Validate composite action.yml structure, SHA pinning, and every run step for shell injection."""
-    doc = parse_yaml_safe(action_yml.read_text(encoding="utf-8"))
+    doc = parse_yaml_safe(action_yml.read_bytes().decode("utf-8"))
     _require(isinstance(doc, dict), f"{action_yml}: root must be a YAML mapping")
     for key in ("name", "author", "description", "branding", "inputs", "outputs", "runs"):
         _require(key in doc, f"{action_yml}: missing required top-level key {key!r}")
