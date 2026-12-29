@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -50,6 +51,35 @@ def _make_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _sync_body(script: str) -> str:
+    marker = "<<'PY'\n"
+    if script.count(marker) != 1:
+        raise AssertionError("Expected one Python heredoc")
+    body = script.split(marker, 1)[1]
+    end = re.search(r"(?m)^PY$", body)
+    if end is None:
+        raise AssertionError("Missing Python heredoc terminator")
+    return body[:end.start()]
+
+
+def _check_hold_assertions(script: str) -> None:
+    lines = [line.strip() for line in script.split("\n") if line.strip() and not line.lstrip().startswith("#")]
+    if not lines or lines[0] != "set -euo pipefail":
+        raise AssertionError("Expected strict shell checks")
+    # Require a straight-line series of shell tests, never a conditional, a
+    # here-document, a suppressed exit, or commands hidden behind an early exit.
+    if any(not re.fullmatch(r'test "\$\{[A-Z_]+\}" = "[A-Za-z0-9_]+"', line) for line in lines[1:]):
+        raise AssertionError("Expected direct output assertions")
+    expected = {
+        "HOLD_BLOCK_OUTCOME": "failure", "HOLD_BLOCK_ACTION_RC": "2",
+        "HOLD_BLOCK_VERIFIER_RC": "0", "HOLD_BLOCK_EXIT_RC": "2",
+    }
+    for var, value in expected.items():
+        command = f'test "${{{var}}}" = "{value}"'
+        if lines.count(command) != 1:
+            raise AssertionError(f"Missing active assertion for {var}")
+
+
 class TestPublishMcpRegistryWorkflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -76,10 +106,7 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             work = Path(tmp)
             # Execute the exact Python body on all platforms. The CI job
             # also exercises its enclosing shell on the release runner.
-            marker = "<<" + chr(39) + "PY" + chr(39) + "\n"
-            self.assertIn(marker, self.sync_script)
-            script, end, _ = self.sync_script.split(marker, 1)[1].partition("\nPY")
-            self.assertTrue(end)
+            script = _sync_body(self.sync_script)
             pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
             patched_pyproject = re.sub(
                 r'(?m)^version = "[^"]+"$',
@@ -148,7 +175,8 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         self.assertEqual(sync_step.get("if"), "startsWith(github.ref, 'refs/tags/v')")
         for step in (local_val_step, pub_val_step, upload_step, download_step):
             self.assertNotIn("if", step)
-            self.assertNotEqual(step.get("continue-on-error"), True)
+        for step in (sync_step, local_val_step, pub_val_step, upload_step, download_step):
+            self.assertIs(step.get("continue-on-error", False), False)
 
         self.assertIn("python3 -I scripts/validate_mcp_manifests.py", local_val_step["run"])
         self.assertIn("./mcp-publisher validate server.json", pub_val_step["run"])
@@ -157,6 +185,97 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         self.assertEqual(upload_step["with"]["if-no-files-found"], "error")
         self.assertEqual(download_step["with"]["name"], "validated-server-json")
         self.assertEqual(download_step["with"]["path"], "validated-manifest")
+
+    def test_sync_heredoc_only_ends_on_exact_delimiter(self):
+        source = "<<" + "'PY'\nPYTHON_VERSION = 3\nPY_version = 7\n"
+        self.assertEqual(_sync_body(source + "PY\n"), "PYTHON_VERSION = 3\nPY_version = 7\n")
+        with self.assertRaises(AssertionError):
+            _sync_body(source + "PY # not the delimiter\n")
+
+    def _exercise_gate(self, script, answers, *, publish=False, digest=None):
+        """Use only fixtures for GitHub and publication. No system CLI is on PATH."""
+        jq, sha = shutil.which("jq"), shutil.which("sha256sum")
+        if not (BASH_BIN and jq and sha):
+            self.skipTest("Release runner fixture needs Bash, jq and sha256sum")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tools = work / "commands"
+            tools.mkdir()
+            (tools / "jq").symlink_to(jq)
+            (tools / "sha256sum").symlink_to(sha)
+            version = "refs/tags/v1.2.3"
+            (work / "validated-manifest").mkdir()
+            data = b"{}"
+            (work / "validated-manifest/server.json").write_bytes(data)
+            for i, (endpoint, response) in enumerate(answers):
+                (work / f"endpoint{i}").write_text(f"repos/owner/repo/{endpoint}")
+                (work / f"response{i}").write_text(json.dumps(response))
+            (work / "calls").write_text("0")
+            _make_executable(work / "mcp-publisher", """#!/bin/bash
+[[ "$#" == 2 && "$1" == publish && "$2" == validated-manifest/server.json ]] || exit 91
+printf done > published
+""")
+            # Shell builtins avoid exposing real gh, sleep or publisher binaries.
+            harness = """
+gh() {
+  local n
+  n="$(<calls)"
+  [[ "$#" == 2 && "$1" == api && -f "endpoint$n" && "$2" == "$(<"endpoint$n")" ]] || return 92
+  printf '%s' "$((n+1))" > calls
+  printf '%s' "$(<"response$n")"
+}
+sleep() { [[ "$#" == 1 && "$1" == 15 ]]; }
+"""
+            result = subprocess.run(
+                [BASH_BIN, "-c", harness + script], cwd=work, capture_output=True,
+                text=True, timeout=15, check=False,
+                env={
+                    "PATH": str(tools), "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "1" * 40,
+                    "GITHUB_REF": version, "GITHUB_EVENT_NAME": "push", "TAG_CREATED": "true",
+                    "TAG_DELETED": "false", "TAG_PROTECTED": "true", "DRY_RUN": "false",
+                    "VALIDATED_DIGEST": digest or hashlib.sha256(data).hexdigest(),
+                },
+            )
+            self.assertEqual((work / "published").exists(), publish, result.stderr)
+            return result.returncode, int((work / "calls").read_text())
+
+    def test_ci_gate_waits_for_exact_success_and_rejects_terminal_failures(self):
+        guard = self.workflow["jobs"]["release-check"]
+        self.assertGreater(guard["timeout-minutes"], 20)
+        script = guard["steps"][0]["run"]
+        endpoint = "actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=" + "1" * 40 + "&per_page=1"
+
+        def answer(status, conclusion=None, commit="1" * 40):
+            return endpoint, {"workflow_runs": [{
+                "head_sha": commit, "status": status, "conclusion": conclusion,
+                "event": "push", "head_branch": "main",
+            }]}
+
+        good = answer("completed", "success")
+        empty = (endpoint, {"workflow_runs": []})
+        self.assertEqual(self._exercise_gate(script, [empty, answer("queued"), answer("in_progress"), good]), (0, 4))
+        for bad in [answer("completed", "failure"), answer("completed", "cancelled"),
+                    answer("completed", "success", "2" * 40), (endpoint, {})]:
+            with self.subTest(bad=bad):
+                rc, calls = self._exercise_gate(script, [bad, good])
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(calls, 1)
+        rc, calls = self._exercise_gate(script, [empty] * 81 + [good])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(calls, 81)
+
+    def test_publish_requires_a_live_matching_tag_and_unchanged_digest(self):
+        script = self.pub_steps[-1]["run"]
+        commit = {"type": "commit", "sha": "1" * 40}
+        tag = {"type": "tag", "sha": "2" * 40}
+        def lookup(obj):
+            return "git/ref/tags/v1.2.3", {"ref": "refs/tags/v1.2.3", "object": obj}
+        annotated = "git/tags/" + tag["sha"], {"sha": tag["sha"], "object": commit}
+        for responses in ([lookup(commit)], [lookup(tag), annotated]):
+            self.assertEqual(self._exercise_gate(script, responses, publish=True), (0, len(responses)))
+        for responses in ([], [lookup(tag)], [lookup(dict(commit, sha="3" * 40))], [lookup(dict(commit, type="tree"))]):
+            self.assertNotEqual(self._exercise_gate(script, responses)[0], 0)
+        self.assertNotEqual(self._exercise_gate(script, [lookup(commit)], digest="4" * 64)[0], 0)
 
     def test_sync_accepts_matching_tag_and_rejects_mismatched_or_invalid_tags(self) -> None:
         proc, doc, _ = self._run_sync_step(
@@ -327,6 +446,8 @@ class TestCompositeActionAndCiWorkflow(unittest.TestCase):
             work = root / "workspace with spaces"
             (work / "local package").mkdir(parents=True)
             (work / "subdir").mkdir()
+            (work / "demo").mkdir()
+            (work / "shadow").symlink_to(work / "demo", target_is_directory=True)
             (work / "dist").mkdir()
             (work / "dist" / "wheel.whl").touch()
             runner_temp = root / "temp"
@@ -362,8 +483,9 @@ chmod +x "$dst"
                 "CAPTURE": str(capture),
             }
             cases = [
-                ("Linux", "subdir", f"{work}/subdir"),
-                ("Linux", "local package[cryptography]", f"{work}/local package[cryptography]"),
+                ("Linux", "./subdir", f"{work}/./subdir"),
+                ("Linux", "./local package", f"{work}/./local package"),
+                ("Linux", "./local package[cryptography]", f"{work}/./local package[cryptography]"),
                 ("Linux", ".[cryptography]", f"{work}/.[cryptography]"),
                 ("Linux", "dist/wheel.whl", f"{work}/dist/wheel.whl"),
                 ("Linux", "dist/wheel.whl[extras]", f"{work}/dist/wheel.whl[extras]"),
@@ -377,7 +499,7 @@ chmod +x "$dst"
             ):
                 cases.append(("Windows", absolute, absolute))
             for spec in (
-                "demo", "demo[crypto]>=1.2", "pkg @ file:///wheels/pkg.whl",
+                "demo", "demo[crypto]", "shadow", "shadow[crypto]", "demo[crypto]>=1.2", "pkg @ file:///wheels/pkg.whl",
                 "git+https://example.invalid/org/pkg.git@v1", "https://example.invalid/wheel.whl",
                 "pkg[crypto] @ https://example.invalid/demo.whl", "file:./local.whl",
             ):
@@ -536,6 +658,7 @@ exit 98
             pubkey_rel = root / "workspace" / "key.pem"
             pubkey_rel.write_text("dummy\n", encoding="utf-8")
             capture_path = root / "captured.json"
+            crlf_marker = root / "emitted-crlf"
 
             _make_executable(
                 fake_bin / "python3",
@@ -543,7 +666,15 @@ exit 98
             )
             _make_executable(
                 fake_bin / "python",
-                f'#!/usr/bin/env bash\nif [[ "$2" == "-c" ]]; then "{sys.executable}" "$@" || exit $?; printf "\\\\r\\\\n"; else exec "{sys.executable}" "$@"; fi\n',
+                f"""#!/usr/bin/env bash
+if [[ "$2" == "-c" ]]; then
+  "{sys.executable}" "$@" || exit $?
+  printf '\\r\\n' || exit $?
+  printf '1' >> "$CRLF_MARKER"
+else
+  exec "{sys.executable}" "$@"
+fi
+""",
             )
             (action_dir / "scripts" / "run_verify.py").write_text(
                 f"""import json, os, pathlib
@@ -563,6 +694,7 @@ pathlib.Path({str(capture_path)!r}).write_text(
                 "RUNNER_OS": "Windows",
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_ACTION_PATH": str(action_dir),
+                "CRLF_MARKER": str(crlf_marker),
                 "QP_BUNDLE_DIR": "bundle",
                 "QP_PUBKEY": "key.pem",
                 "QP_ALLOW_LEGACY_SIG": "false",
@@ -578,6 +710,7 @@ pathlib.Path({str(capture_path)!r}).write_text(
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(crlf_marker.read_bytes(), b"11")
             captured = json.loads(capture_path.read_text(encoding="utf-8"))
             self.assertEqual(captured["bundle_dir"], str(bundle_rel.resolve()))
             self.assertEqual(captured["pubkey"], str(pubkey_rel.resolve()))
@@ -598,6 +731,7 @@ pathlib.Path({str(capture_path)!r}).write_text(
                 check=False,
             )
             self.assertEqual(proc_tilde.returncode, 0, proc_tilde.stderr)
+            self.assertEqual(crlf_marker.read_bytes(), b"1111")
             captured_tilde = json.loads(capture_path.read_text(encoding="utf-8"))
             self.assertEqual(captured_tilde["bundle_dir"], "~/bundle")
             self.assertEqual(captured_tilde["pubkey"], "~/key.pem")
@@ -637,18 +771,26 @@ pathlib.Path({str(capture_path)!r}).write_text(
         assert_index, assert_step = _find_step(steps, name="Assert composite action outputs")
         self.assertGreater(assert_index, block_index)
         self.assertNotIn("if", assert_step)
-        self.assertFalse(assert_step.get("continue-on-error", False))
+        self.assertIs(assert_step.get("continue-on-error", False), False)
         self.assertEqual(assert_step.get("shell"), "bash")
         assert_env = assert_step["env"]
         self.assertEqual(assert_env["HOLD_BLOCK_OUTCOME"], "${{ steps.verify-hold-block.outcome }}")
         self.assertEqual(assert_env["HOLD_BLOCK_ACTION_RC"], "${{ steps.verify-hold-block.outputs.action_exit_code }}")
         self.assertEqual(assert_env["HOLD_BLOCK_VERIFIER_RC"], "${{ steps.verify-hold-block.outputs.verifier_exit_code }}")
         assert_run = assert_step["run"]
-        self.assertIn('test "${HOLD_BLOCK_OUTCOME}" = "failure"', assert_run)
-        self.assertIn('test "${HOLD_BLOCK_ACTION_RC}" = "2"', assert_run)
-        self.assertIn('test "${HOLD_BLOCK_VERIFIER_RC}" = "0"', assert_run)
         self.assertEqual(assert_env["HOLD_BLOCK_EXIT_RC"], "${{ steps.verify-hold-block.outputs.exit_code }}")
-        self.assertIn('test "${HOLD_BLOCK_EXIT_RC}" = "2"', assert_run)
+        _check_hold_assertions(assert_run)
+        for var in ("OUTCOME", "ACTION_RC", "VERIFIER_RC", "EXIT_RC"):
+            command = next(line for line in assert_run.splitlines() if "HOLD_BLOCK_" + var in line)
+            for changed in ("# " + command, command + " || true", "if false; then\n" + command + "\nfi"):
+                with self.subTest(command=changed), self.assertRaises(AssertionError):
+                    _check_hold_assertions(assert_run.replace(command, changed))
+
+        _, skip_step = _find_step(steps, step_id="verify-skip-install")
+        self.assertEqual(skip_step["with"]["skip-install"], "true")
+        self.assertEqual(skip_step["env"]["QP_TEST_FORBID_INSTALL"], "1")
+        self.assertEqual(skip_step["with"]["package-source"], "./__skip_install_must_never_be_installed__.whl")
+        self.assertFalse((ROOT / skip_step["with"]["package-source"]).exists())
 
         # Pre-install step must also run under bash for cross-platform matrix compatibility.
         _, preinstall_step = _find_step(steps, name="Pre-install for skip-install verification")

@@ -18,7 +18,7 @@ about:
 source:
   project: https://github.com/Quorum-Proof/quorumproof-verify
   branch: main
-  commit: b72209bbf934eb25308000aa7ee25ca2d9f0ba11
+  commit: 00af1079a269c67635e60cee38929771dc42b8d7
   dockerfile: deploy/docker-mcp/Dockerfile
 run:
   disableNetwork: true

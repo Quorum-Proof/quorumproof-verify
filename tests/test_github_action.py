@@ -52,6 +52,7 @@ def _load_validator():
 
 def _assert_unique_output(out_text: str, key: str, expected: str) -> None:
     """Assert GITHUB_OUTPUT contains exactly one complete LF-delimited record for key."""
+    assert "\r" not in out_text and out_text.endswith("\n")
     lines = [line for line in out_text.split("\n") if line != ""]
     matches = [line for line in lines if line.startswith((f"{key}=", f"{key}<<"))]
     assert matches == [f"{key}={expected}"], f"Expected single {key}={expected!r}, got {matches!r}"
@@ -218,7 +219,7 @@ def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch) 
             ]
         )
         assert rc == 3
-        out_text = out_file.read_text(encoding="utf-8")
+        out_text = out_file.read_bytes().decode("utf-8")
         _assert_unique_output(out_text, "verdict", "TAMPER_OR_INVALID")
         _assert_unique_output(out_text, "action_exit_code", "3")
         _assert_unique_output(out_text, "verifier_exit_code", "3")
@@ -236,7 +237,7 @@ def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch) 
         ]
     )
     assert rc_bad_unsigned == 3
-    _assert_unique_output(out_bad_unsigned.read_text(encoding="utf-8"), "action_exit_code", "3")
+    _assert_unique_output(out_bad_unsigned.read_bytes().decode("utf-8"), "action_exit_code", "3")
     rc_nonbool, rep_nonbool = runner.run_verification(
         FIXTURES / "pass_bundle",
         pubkey=None,
@@ -257,7 +258,7 @@ def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch) 
         ]
     )
     assert rc_blank_key == 3
-    _assert_unique_output(out_blank_key.read_text(encoding="utf-8"), "exit_code", "3")
+    _assert_unique_output(out_blank_key.read_bytes().decode("utf-8"), "exit_code", "3")
 
 
 def test_runner_rejects_malformed_verdicts_checks_and_nonboolean_signature(tmp_path: Path, monkeypatch) -> None:
@@ -465,7 +466,7 @@ def test_runner_no_toctou_reopen_after_verification(tmp_path: Path, monkeypatch)
     assert rep["chain_head_sha256"] == orig_head
     assert rep["matched_count"] == 8
     assert rep["drift_count"] == 0
-    out_text = out_file.read_text(encoding="utf-8")
+    out_text = out_file.read_bytes().decode("utf-8")
     _assert_unique_output(out_text, "verdict", "INTEGRITY_OK_UNSIGNED")
     _assert_unique_output(out_text, "bundle_sha256", orig_manifest_sha)
     _assert_unique_output(out_text, "chain_head_sha256", orig_head)
@@ -492,7 +493,7 @@ def test_runner_summary_and_output_ordering_fail_closed(tmp_path: Path, monkeypa
     assert rep["verdict"] == "TAMPER_OR_INVALID"
     assert rep["error"] == "STEP_SUMMARY_WRITE_FAILED"
     assert json.loads(captured.out)["error"] == "STEP_SUMMARY_WRITE_FAILED"
-    out_text = out_file.read_text(encoding="utf-8")
+    out_text = out_file.read_bytes().decode("utf-8")
     assert "action_exit_code=0" not in out_text
     assert "INTEGRITY_OK_UNSIGNED" not in out_text
     _assert_unique_output(out_text, "verdict", "TAMPER_OR_INVALID")
@@ -523,7 +524,7 @@ def test_runner_summary_and_output_ordering_fail_closed(tmp_path: Path, monkeypa
     assert rep_fmt["error"] == "SUMMARY_FORMAT_FAILED"
     assert rep_fmt["verdict"] == "TAMPER_OR_INVALID"
     assert json.loads(captured_fmt.out)["action_exit_code"] == 3
-    fmt_out_text = out_fmt.read_text(encoding="utf-8")
+    fmt_out_text = out_fmt.read_bytes().decode("utf-8")
     assert "action_exit_code=0" not in fmt_out_text
     _assert_unique_output(fmt_out_text, "verdict", "TAMPER_OR_INVALID")
     _assert_unique_output(fmt_out_text, "action_exit_code", "3")
@@ -626,9 +627,9 @@ def test_runner_preserves_pubkey_whitespace_and_handles_expanduser_errors(tmp_pa
         assert rc_exp == 3
         assert rep_exp["verdict"] == "TAMPER_OR_INVALID"
         assert rep_exp["error"] == "INVALID_PATH_INPUT"
-        _assert_unique_output(out_p.read_text(encoding="utf-8"), "verdict", "TAMPER_OR_INVALID")
-        _assert_unique_output(out_p.read_text(encoding="utf-8"), "action_exit_code", "3")
-        _assert_unique_output(out_p.read_text(encoding="utf-8"), "exit_code", "3")
+        _assert_unique_output(out_p.read_bytes().decode("utf-8"), "verdict", "TAMPER_OR_INVALID")
+        _assert_unique_output(out_p.read_bytes().decode("utf-8"), "action_exit_code", "3")
+        _assert_unique_output(out_p.read_bytes().decode("utf-8"), "exit_code", "3")
         assert "INVALID_PATH_INPUT" in sum_p.read_text(encoding="utf-8")
 
 
@@ -648,7 +649,7 @@ def test_action_runner_unsigned_and_tamper_without_cryptography(tmp_path: Path, 
     assert rep_default["verifier_exit_code"] == 0
     assert rep_default["error"] == "SIGNATURE_REQUIRED"
     assert rep_default["matched_count"] == 8 and rep_default["drift_count"] == 0
-    default_out_text = out_default.read_text(encoding="utf-8")
+    default_out_text = out_default.read_bytes().decode("utf-8")
     _assert_unique_output(default_out_text, "verdict", "INTEGRITY_OK_UNSIGNED")
     _assert_unique_output(default_out_text, "signature_verified", "false")
     _assert_unique_output(default_out_text, "action_exit_code", "3")
@@ -678,7 +679,7 @@ def test_action_runner_unsigned_and_tamper_without_cryptography(tmp_path: Path, 
     assert rep_unsigned["verdict"] == "INTEGRITY_OK_UNSIGNED"
     assert rep_unsigned["signature_verified"] is False
     assert rep_unsigned["matched_count"] == 8 and rep_unsigned["drift_count"] == 0
-    out_text = out_pass.read_text(encoding="utf-8")
+    out_text = out_pass.read_bytes().decode("utf-8")
     _assert_unique_output(out_text, "verdict", "INTEGRITY_OK_UNSIGNED")
     _assert_unique_output(out_text, "signature_verified", "false")
     _assert_unique_output(out_text, "action_exit_code", "0")
@@ -750,7 +751,7 @@ def test_action_runner_pass_hold_tamper_wrong_key_and_unsigned(tmp_path: Path, m
     assert rep["verdict"] == "PASS_READY_FOR_RELEASE"
     assert rep["signature_verified"] is True
     assert rep["matched_count"] == 8 and rep["drift_count"] == 0
-    out_text = out_pass.read_text(encoding="utf-8")
+    out_text = out_pass.read_bytes().decode("utf-8")
     _assert_unique_output(out_text, "verdict", "PASS_READY_FOR_RELEASE")
     _assert_unique_output(out_text, "signature_verified", "true")
     _assert_unique_output(out_text, "action_exit_code", "0")
@@ -768,7 +769,7 @@ def test_action_runner_pass_hold_tamper_wrong_key_and_unsigned(tmp_path: Path, m
     assert rep_allow["verdict"] == "HOLD_REGRESSION_DETECTED"
     assert rep_allow["signature_verified"] is True
     assert rep_allow["matched_count"] == 5 and rep_allow["drift_count"] == 3
-    hold_allow_out = out_hold.read_text(encoding="utf-8")
+    hold_allow_out = out_hold.read_bytes().decode("utf-8")
     _assert_unique_output(hold_allow_out, "verdict", "HOLD_REGRESSION_DETECTED")
     _assert_unique_output(hold_allow_out, "signature_verified", "true")
     _assert_unique_output(hold_allow_out, "action_exit_code", "0")
@@ -784,7 +785,7 @@ def test_action_runner_pass_hold_tamper_wrong_key_and_unsigned(tmp_path: Path, m
     assert rc_block == 2
     assert rep_block["action_exit_code"] == 2
     assert rep_block["verifier_exit_code"] == 0
-    hold_block_out = out_hold_block.read_text(encoding="utf-8")
+    hold_block_out = out_hold_block.read_bytes().decode("utf-8")
     _assert_unique_output(hold_block_out, "verdict", "HOLD_REGRESSION_DETECTED")
     _assert_unique_output(hold_block_out, "signature_verified", "true")
     _assert_unique_output(hold_block_out, "action_exit_code", "2")
@@ -886,15 +887,133 @@ def test_output_rollback_and_duplicate_formats(tmp_path, monkeypatch):
     import pytest
     with pytest.raises(AssertionError):
         _assert_unique_output("key=x\nkey<<END\nx\nEND\n", "key", "x")
+    with pytest.raises(AssertionError):
+        _assert_unique_output("key=x\rnext=y\n", "key", "x")
     mod = _load_module("qp_write_probe", ROOT / "scripts" / "run_verify.py")
     path = tmp_path / "result"
     path.write_bytes(b"before=keep\n")
     monkeypatch.setenv("GITHUB_OUTPUT", str(path))
     def partial(target, text):
-        with open(target, "ab") as stream:
-            stream.write(text.encode()[:5])
+        target.write(text[:5])
         raise OSError("interrupted")
     monkeypatch.setattr(mod, "_write_text_append", partial)
     with pytest.raises(OSError):
         mod._write_outputs({"test": "yes"})
     assert path.read_bytes() == b"before=keep\n"
+
+
+@pytest.mark.parametrize("argv", [["--bundle-dir"], ["--not-an-option"], ["--allow-unsig", "true"]])
+def test_bad_arguments_return_structured_failure(tmp_path, monkeypatch, capsys, argv):
+    runner = _load_runner()
+    out = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert runner.main(argv) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "INVALID_ARGUMENTS"
+    _assert_unique_output(out.read_bytes().decode("utf-8"), "exit_code", "3")
+    with pytest.raises(SystemExit) as help_exit:
+        runner.main(["--help"])
+    assert help_exit.value.code == 0
+
+
+def test_summary_identifiers_roundtrip_and_remain_distinct():
+    runner = _load_runner()
+    ids = ["a" + chr(96) + "b", "a'b", "a|b", r"a\u007cb", "a\u200bb", "a\u202eb", "a\nb", "a b"]
+    cells = [runner._md_cell(value) for value in ids]
+    assert len(set(cells)) == len(ids)
+    assert all(cell.isascii() and "|" not in cell and chr(96) not in cell for cell in cells)
+    assert [json.loads('"' + cell + '"') for cell in cells] == ids
+
+
+@pytest.mark.parametrize("failure", ["stdout-write", "stdout-flush", "outputs"])
+def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, failure):
+    runner = _load_runner()
+    out, summary = tmp_path / "out", tmp_path / "summary"
+    for name, path in [("GITHUB_OUTPUT", out), ("GITHUB_STEP_SUMMARY", summary)]:
+        path.write_bytes(b"previous\n")
+        monkeypatch.setenv(name, str(path))
+    if failure == "outputs":
+        append = runner._write_text_append
+
+        def write(stream, data):
+            if Path(stream.name) == out and b"INTEGRITY_OK_UNSIGNED" in data:
+                stream.write(data[:10])
+                raise OSError("test interruption")
+            append(stream, data)
+
+        monkeypatch.setattr(runner, "_write_text_append", write)
+    else:
+        stdout = Mock()
+        getattr(stdout, failure.split("-")[1]).side_effect = BrokenPipeError("closed")
+        monkeypatch.setattr(runner.sys, "stdout", stdout)
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    assert rc == 3
+    code = "GITHUB_OUTPUT_WRITE_FAILED" if failure == "outputs" else "STDOUT_WRITE_FAILED"
+    assert report["error"] == code
+    for path in [out, summary]:
+        text = path.read_bytes().decode("utf-8")
+        assert text.startswith("previous\n")
+        assert "INTEGRITY_OK_UNSIGNED" not in text
+        assert text.count("TAMPER_OR_INVALID") == 1
+    _assert_unique_output(out.read_bytes().decode("utf-8"), "action_exit_code", "3")
+    assert code in summary.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX rename of open files")
+def test_rollback_preserves_replacement_and_concurrent_append(tmp_path, monkeypatch):
+    runner = _load_runner()
+    output = tmp_path / "original"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    output.write_bytes(b"old\n")
+
+    def switch(stream, data):
+        stream.write(data)
+        output.rename(tmp_path / "moved")
+        output.write_bytes(b"replacement\n")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(runner, "_write_text_append", switch)
+    with pytest.raises(OSError, match="interrupted"):
+        runner._write_outputs({"id": "x"})
+    assert output.read_bytes() == b"replacement\n"
+    assert (tmp_path / "moved").read_bytes() == b"old\n"
+
+    runner = _load_runner()
+    with pytest.raises(OSError, match="Rollback failed"):
+        with runner._publication(str(output), "first\n"):
+            with output.open("ab") as other:
+                other.write(b"second\n")
+            raise OSError("interrupted")
+    assert output.read_bytes().endswith(b"second\n")
+
+
+def test_publication_serializes_writers(tmp_path):
+    runner = _load_runner()
+    path = str(tmp_path / "out")
+    with runner._publication(path, "first\n"):
+        with pytest.raises(OSError):
+            with runner._publication(path, "second\n"):
+                pytest.fail("allowed a competing append")
+    assert Path(path).read_bytes() == b"first\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX closed pipe exit semantics")
+def test_cli_closed_stdout_keeps_failure_exit_code(tmp_path):
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    out = tmp_path / "outputs"
+    summary = tmp_path / "summary"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/run_verify.py"),
+             "--bundle-dir", str(FIXTURES / "pass_bundle"), "--allow-unsigned", "true"],
+            stdout=write_fd, stderr=subprocess.PIPE, check=False, timeout=20,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src"),
+                 "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)},
+        )
+    finally:
+        os.close(write_fd)
+    assert proc.returncode == 3
+    assert json.loads(proc.stderr)["error"] == "STDOUT_WRITE_FAILED"
+    _assert_unique_output(out.read_bytes().decode("utf-8"), "exit_code", "3")
+    assert "INTEGRITY_OK_UNSIGNED" not in summary.read_text(encoding="utf-8")

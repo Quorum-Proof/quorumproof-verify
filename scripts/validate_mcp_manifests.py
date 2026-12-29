@@ -10,9 +10,11 @@ import json
 import re
 import shlex
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from urllib.parse import urlsplit
 
 REVERSE_DNS_RE = re.compile(r"^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+/[a-zA-Z0-9._-]+$")
 SEMVER_RE = re.compile(
@@ -72,6 +74,14 @@ def _split_physical_lines(text: str, *, context: str) -> list[str]:
     return normalized.split("\n")
 
 
+def _yaml_quote_start(text: str, pos: int) -> bool:
+    """Only a quote at a scalar boundary introduces a quoted value."""
+    i = pos - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    return i < 0 or text[i] in "[{,:" or (text[i] == "-" and not text[:i].strip(" \t"))
+
+
 def _strip_yaml_comment(line: str) -> str:
     """Strip unquoted YAML comments (`#...` preceded by start-of-line or ASCII whitespace)."""
     in_single = False
@@ -93,9 +103,9 @@ def _strip_yaml_comment(line: str) -> str:
             if ch == '"':
                 in_double = False
         else:
-            if ch == "'":
+            if ch == "'" and _yaml_quote_start(line, i):
                 in_single = True
-            elif ch == '"':
+            elif ch == '"' and _yaml_quote_start(line, i):
                 in_double = True
             elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
                 return line[:i].rstrip(" \t")
@@ -130,10 +140,10 @@ def _split_top_level(text: str, sep: str) -> list[str]:
             if ch == '"':
                 in_double = False
         else:
-            if ch == "'":
+            if ch == "'" and _yaml_quote_start(text, i):
                 in_single = True
                 buf.append(ch)
-            elif ch == '"':
+            elif ch == '"' and _yaml_quote_start(text, i):
                 in_double = True
                 buf.append(ch)
             elif ch in "[{":
@@ -178,9 +188,9 @@ def _flow_bracket_balance(text: str) -> int:
             if ch == '"':
                 in_double = False
         else:
-            if ch == "'":
+            if ch == "'" and _yaml_quote_start(text, i):
                 in_single = True
-            elif ch == '"':
+            elif ch == '"' and _yaml_quote_start(text, i):
                 in_double = True
             elif ch in "[{":
                 depth += 1
@@ -219,9 +229,9 @@ def _find_mapping_colon(text: str, *, in_flow: bool = False) -> int:
                 in_double = False
                 prev_non_space = '"'
         else:
-            if ch == "'":
+            if ch == "'" and _yaml_quote_start(text, i):
                 in_single = True
-            elif ch == '"':
+            elif ch == '"' and _yaml_quote_start(text, i):
                 in_double = True
             elif ch in "[{":
                 depth += 1
@@ -241,6 +251,14 @@ def _find_mapping_colon(text: str, *, in_flow: bool = False) -> int:
     return -1
 
 
+def _flow_entries(inner: str) -> list[str]:
+    parts = _split_top_level(inner, ",")
+    if not parts[-1].strip(" \t"):
+        parts.pop()
+    _require(all(p.strip(" \t") for p in parts), "Empty YAML flow entry")
+    return parts
+
+
 def _parse_yaml_scalar(raw: str) -> Any:
     s = raw.strip(" \t")
     if not s:
@@ -249,15 +267,13 @@ def _parse_yaml_scalar(raw: str) -> Any:
         inner = s[1:-1].strip(" \t")
         if not inner:
             return []
-        return [_parse_yaml_scalar(item) for item in _split_top_level(inner, ",") if item.strip(" \t")]
+        return [_parse_yaml_scalar(item) for item in _flow_entries(inner)]
     if s[0] == "{" and s[-1] == "}":
         inner = s[1:-1].strip(" \t")
         if not inner:
             return {}
         out: dict[str, Any] = {}
-        for item in _split_top_level(inner, ","):
-            if not item.strip(" \t"):
-                continue
+        for item in _flow_entries(inner):
             idx = _find_mapping_colon(item, in_flow=True)
             if idx < 0:
                 raise ManifestValidationError(f"Invalid YAML flow mapping entry: {item!r}")
@@ -268,9 +284,10 @@ def _parse_yaml_scalar(raw: str) -> Any:
             v = _parse_yaml_scalar(item[idx + 1 :])
             out[k] = v
         return out
-    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+    if s[0] == "'":
+        _require(bool(re.fullmatch(r"'(?:[^']|'')*'", s)), f"Invalid single-quoted YAML scalar: {s!r}")
         return s[1:-1].replace("''", "'")
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+    if s[0] == '"':
         try:
             return json.loads(s)
         except ValueError as exc:
@@ -319,6 +336,9 @@ def _measure_yaml_indent(raw_line: str, line_no: int) -> int:
 def _parse_yaml_stdlib(text: str) -> Any:
     """Single deterministic, pure-stdlib YAML 1.2 subset parser for workflows, actions, and catalogs."""
     raw_lines = _split_physical_lines(text, context="YAML")
+    final_lf = text.endswith("\n")
+    if final_lf:
+        raw_lines.pop()  # split() sentinel, not an empty line in a literal block
     n = len(raw_lines)
 
     def _next_meaningful(idx: int) -> int:
@@ -384,13 +404,15 @@ def _parse_yaml_stdlib(text: str) -> Any:
                 )
             block_lines.append(raw[block_indent:])
             i += 1
+        terminated = i < n or final_lf
         while block_lines and block_lines[-1] == "" and chomp != "+":
             block_lines.pop()
+            terminated = True
         if style == "|":
             content = "\n".join(block_lines)
         else:
             raise ManifestValidationError("Folded YAML scalars are unsupported. Use literal blocks.")
-        if chomp != "-" and block_lines:
+        if chomp != "-" and block_lines and terminated:
             content += "\n"
         return content, i
 
@@ -592,11 +614,16 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ManifestValidationError(f"Invalid JSON constant: {value}")
+
+
 def _load_json(path: Path) -> Any:
     try:
         return json.loads(
             path.read_bytes().decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
         )
     except ManifestValidationError as exc:
         raise ManifestValidationError(f"{path}: {exc}") from exc
@@ -730,6 +757,32 @@ def _collect_uses_refs(node: Any) -> list[str]:
     return refs
 
 
+def _valid_https_endpoint(value: Any) -> bool:
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        port = url.port  # Fail on malformed ports and values outside 0..65535.
+        if url.scheme != "https" or not host or url.username is not None or port == 0:
+            return False
+        if url.netloc.endswith(":") or "\\" in url.netloc:
+            return False
+        if url.netloc.startswith("["):
+            if not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", url.netloc):
+                return False
+            ipaddress.IPv6Address(host)
+        elif re.fullmatch(r"[0-9.]+", host):
+            ipaddress.IPv4Address(host)
+        elif len(host) > 253 or not all(
+            len(label) <= 63 and HOST_LABEL_RE.fullmatch(label) for label in host.split(".")
+        ):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
 def validate_official_server_json(path: Path, expect_packages: bool = True) -> None:
     doc = _load_json(path)
     _require(isinstance(doc, dict), f"{path}: root must be object")
@@ -783,9 +836,13 @@ def validate_official_server_json(path: Path, expect_packages: bool = True) -> N
             _require(isinstance(identifier, str) and bool(identifier.strip()), f"{path}: package identifier missing")
             transport = pkg.get("transport")
             _require(
-                isinstance(transport, dict) and transport.get("type") in {"stdio", "streamable-http", "sse"},
+                isinstance(transport, dict)
+                and isinstance(transport.get("type"), str)
+                and transport["type"] in {"stdio", "streamable-http", "sse"},
                 f"{path}: invalid package transport",
             )
+            if name == "io.github.Quorum-Proof/quorumproof-verify":
+                _require(transport["type"] == "stdio", f"{path}: offline packages require stdio")
             reg_type = pkg.get("registryType")
             if reg_type == "pypi":
                 pkg_ver = pkg.get("version")
@@ -815,14 +872,20 @@ def validate_official_server_json(path: Path, expect_packages: bool = True) -> N
                     )
 
     remotes = doc.get("remotes")
+    if name == "io.github.Quorum-Proof/quorumproof-verify":
+        _require("remotes" not in doc, f"{path}: offline verifier must not advertise remotes")
+        return
     _require(isinstance(remotes, list) and len(remotes) >= 1, f"{path}: expected at least one remote endpoint")
     for remote in remotes:
         _require(isinstance(remote, dict), f"{path}: remote entry must be object")
-        _require(remote.get("type") in {"streamable-http", "sse"}, f"{path}: invalid remote type")
+        _require(
+            isinstance(remote.get("type"), str) and remote["type"] in {"streamable-http", "sse"},
+            f"{path}: invalid remote type",
+        )
         remote_url = remote.get("url")
         _require(
-            isinstance(remote_url, str) and remote_url.startswith("https://") and not any(c.isspace() for c in remote_url),
-            f"{path}: remote url must be https",
+            _valid_https_endpoint(remote_url),
+            f"{path}: remote url must be https with a valid host and port",
         )
 
 
@@ -961,6 +1024,10 @@ def _parse_gha_publish_expr(raw_if: str, path: Path) -> Any:
     def _parse_unary() -> Any:
         if _peek() is not None and _peek()[0] == "NOT":
             _consume("NOT")
+            # Actions binds ! before equality. Require explicit grouping so a
+            # negated comparison has the same meaning in both evaluators.
+            if pos + 1 < len(tokens) and tokens[pos + 1][0] in ("EQ", "NEQ"):
+                raise ManifestValidationError(f"{path}: parenthesize the comparison after a negation")
             return ("NOT", _parse_unary())
         return _parse_primary()
 
@@ -1052,8 +1119,22 @@ def _eval_gha_publish_ast(node: Any, env: Mapping[str, str]) -> bool:
     raise ManifestValidationError(f"Unknown GHA expression node: {node!r}")
 
 
-def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
+def _validate_publish_if_expression(pub_if: str, path: Path, *, dry_run_type: str = "choice") -> None:
     ast_root = _parse_gha_publish_expr(pub_if, path)
+
+    def uses_typed_input(node: Any) -> bool:
+        if node[0] in ("AND", "OR"):
+            return uses_typed_input(node[1]) or uses_typed_input(node[2])
+        if node[0] == "NOT":
+            return uses_typed_input(node[1])
+        return node[0] in ("EQ", "NEQ", "STARTS_WITH") and node[1] == "inputs.dry_run"
+
+    # github.event.inputs contains strings. inputs preserves a Boolean input
+    # as a Boolean, which this string-only expression evaluator cannot compare.
+    _require(
+        dry_run_type == "choice" or not uses_typed_input(ast_root),
+        f"{path}: inputs.dry_run string comparisons require a choice input",
+    )
 
     def requires_tag(node: Any) -> bool:
         if node[0] == "OR":
@@ -1063,9 +1144,10 @@ def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
         return node == ("STARTS_WITH", "github.ref", "refs/tags/v")
 
     _require(requires_tag(ast_root), f"{path}: publish job condition requires an explicit version tag on every path")
-    explicit_status = bool(re.search(r"\bsuccess\s*\(", pub_if, re.I))
+    explicit_status = bool(re.search(r"\bsuccess\s*\(", pub_if, re.IGNORECASE))
     refs = (
         "refs/tags/v0.1.0",
+        "refs/tags/v2.8.4",
         "refs/tags/v1.2.3-rc.1",
         "refs/tags/1.0.0",
         "refs/tags/release-1",
@@ -1094,7 +1176,7 @@ def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
                     "github.ref_type": ref_type,
                     "github.ref_name": ref_name,
                     "github.event_name": event,
-                    "inputs.dry_run": dry_run,
+                    "inputs.dry_run": dry_run if dry_run_type == "choice" else "",
                     "github.event.inputs.dry_run": dry_run,
                 }
                 if explicit_status:
@@ -1105,29 +1187,12 @@ def _validate_publish_if_expression(pub_if: str, path: Path) -> None:
                 authorized = is_v_tag and (
                     event == "push" or (event == "workflow_dispatch" and dry_run == "false")
                 )
-                if not authorized and actual:
+                if actual != authorized:
+                    problem = "blocks valid" if authorized else "permits unauthorized"
                     raise ManifestValidationError(
-                        f"{path}: publish job condition permits unauthorized trigger "
+                        f"{path}: publish job condition {problem} trigger "
                         f"(ref={ref!r}, event={event!r}, dry_run={dry_run!r})"
                     )
-
-    # Confirm the two legitimate publishing triggers are still permitted.
-    for ref, event, dry_run in (
-        ("refs/tags/v0.1.0", "push", ""),
-        ("refs/tags/v0.1.0", "workflow_dispatch", "false"),
-    ):
-        env = {
-            "github.ref": ref,
-            "github.ref_type": "tag",
-            "github.ref_name": ref[len("refs/tags/") :],
-            "github.event_name": event,
-            "inputs.dry_run": dry_run,
-            "github.event.inputs.dry_run": dry_run,
-        }
-        _require(
-            _eval_gha_publish_ast(ast_root, env),
-            f"{path}: publish job condition blocks valid trigger (ref={ref!r}, event={event!r}, dry_run={dry_run!r})",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1180,7 +1245,10 @@ def _extract_shell_heredocs(line: str) -> list[tuple[bool, str]]:
             continue
         if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
             break
-        if ch == "<" and i + 1 < n and line[i + 1] == "<" and (i + 2 >= n or line[i + 2] != "<"):
+        if line.startswith("<<<", i):  # A here-string has no following body.
+            i += 3
+            continue
+        if line.startswith("<<", i):
             m = _SHELL_HEREDOC_RE.match(line, i)
             if m:
                 strip_tabs = m.group(1) == "-"
@@ -1284,7 +1352,9 @@ def _shell_logical_lines(script: str, context: str) -> list[str]:
                 break
             pending_heredocs.extend(_extract_shell_heredocs(raw))
             if _ends_with_unquoted_backslash(raw):
-                buf += raw[:-1] + " "
+                # Bash removes both characters, preserving only explicit spaces.
+                _require(i < n, f"{context}: unfinished shell continuation")
+                buf += raw[:-1]
                 continue
             buf += raw
             break
@@ -1384,27 +1454,28 @@ def _parse_shell_statements(script: str, context: str) -> tuple[list[_ShellState
     for line in logical_lines:
         if case_depth > 0:
             stripped = line.strip(" \t")
-            if stripped == "esac" or stripped.startswith("esac ") or stripped.startswith("esac;"):
+            if stripped == "esac" or stripped.startswith(("esac ", "esac;")):
                 case_depth -= 1
             else:
                 stmts.append(_ShellStatement(stages=(), suppressed=False, in_control_flow=True, raw=stripped))
             continue
 
         # Split line into sequential lists delimited by `;` or background `&` (not `&&`, `>&`, `&>`).
-        # Replace `>&` and `&>` temporarily only inside splitter by checking `&&` first.
-        seq_parts: list[tuple[str, str]] = []
+        # Refuse commands that continue a conditional or pipeline across lines.
+        parts = _split_shell_top_level(line, ("&&", "||", "|", ";", "&"))
+        _require(not (len(parts) > 1 and parts[-1][0] == "" and parts[-2][1] in {"&&", "||", "|"}),
+                 f"{context}: unsupported multiline shell operator")
         raw_parts = _split_shell_top_level(line, ("&&", "||", ";", "&"))
         # Re-group `&&` and `||` into AND-OR lists, separated by `;` or `&`
         cur_list: list[tuple[str, str]] = []
         for chunk, op in raw_parts:
             if op in ("&&", "||"):
                 cur_list.append((chunk, op))
-            elif op == "&" and (chunk.endswith(">") or chunk.endswith("<")):
+            elif op == "&" and chunk.endswith((">", "<")):
                 # Redirection like `>&2`: keep joined to next chunk
                 cur_list.append((chunk + "&", ""))
             else:
                 cur_list.append((chunk, op))
-                seq_parts.append(("", ""))  # marker flushed below
                 list_has_or = any(item_op in ("||", "&&") for _, item_op in cur_list)
                 list_background = op == "&"
                 # Rejoin redirected fragments where item_op == "" before last element
@@ -1427,6 +1498,10 @@ def _parse_shell_statements(script: str, context: str) -> tuple[list[_ShellState
                     chunk_work = item_chunk.strip(" \t")
                     if not chunk_work:
                         continue
+                    _require(
+                        not re.match(r"(?:function(?:\s|$)|[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\))", chunk_work),
+                        f"{context}: shell function definitions are not allowed",
+                    )
                     in_cf = cf_depth > 0 or case_depth > 0
                     suppressed = list_has_or or list_background
 
@@ -1540,18 +1615,18 @@ def _require_strict_shell_options(
                     )
                     i += 2
                     continue
-                elif idx < before_idx and not stmt.in_control_flow and not stmt.suppressed:
-                    if tok.startswith("-") and not tok.startswith("--"):
-                        flags = tok[1:]
-                        if "e" in flags:
+                elif (idx < before_idx and not stmt.in_control_flow and not stmt.suppressed
+                      and tok.startswith("-") and not tok.startswith("--")):
+                    flags = tok[1:]
+                    if "e" in flags:
+                        errexit = True
+                    if flags.endswith("o") and i + 1 < len(args):
+                        if args[i + 1] == "pipefail":
+                            pipefail = True
+                        elif args[i + 1] == "errexit":
                             errexit = True
-                        if flags.endswith("o") and i + 1 < len(args):
-                            if args[i + 1] == "pipefail":
-                                pipefail = True
-                            elif args[i + 1] == "errexit":
-                                errexit = True
-                            i += 2
-                            continue
+                        i += 2
+                        continue
                 i += 1
     _require(
         errexit and pipefail,
@@ -1607,7 +1682,7 @@ def _extract_cosign_verify_blob(
     i = 2
     while i < len(argv):
         tok = argv[i]
-        if tok.startswith("--certificate-identity-regexp") or tok.startswith("--certificate-oidc-issuer-regexp"):
+        if tok.startswith(("--certificate-identity-regexp", "--certificate-oidc-issuer-regexp")):
             raise ManifestValidationError(
                 f"{path}: overly broad --certificate-identity-regexp is disallowed; use exact --certificate-identity"
             )
@@ -1726,12 +1801,7 @@ def _validate_publisher_verification_step(
 ) -> None:
     """Shared verification routine enforcing SHA-256 + exact Sigstore cosign before tar extraction."""
     step_map = _require_unconditional_step(step, path, job_name, "mcp-publisher verification step")
-    step_env = step_map.get("env")
-    if isinstance(step_env, Mapping) and "MCP_PUBLISHER_VERSION" in step_env:
-        _require(
-            step_env["MCP_PUBLISHER_VERSION"] == expected_version,
-            f"{path}: {job_name} step overrides MCP_PUBLISHER_VERSION",
-        )
+    _require("env" not in step_map, f"{path}: {job_name} verification step must inherit only the reviewed environment")
     stmts, exec_text = _parse_shell_statements(step_map["run"], f"{path}:{job_name}")
     _require(
         "--certificate-identity-regexp" not in exec_text
@@ -1765,10 +1835,9 @@ def _validate_publisher_verification_step(
                 sha_archive = cand_sha
 
         cand_cosign = _extract_cosign_verify_blob(stmt, expected_version, path, job_name)
-        if cand_cosign is not None:
-            if cosign_idx is None:
-                cosign_idx = idx
-                cosign_archive = cand_cosign
+        if cand_cosign is not None and cosign_idx is None:
+            cosign_idx = idx
+            cosign_archive = cand_cosign
 
         cand_tar = _extract_tar_archive(stmt)
         if cand_tar is not None:
@@ -1870,7 +1939,7 @@ def _step_mutates_server_json(step: Mapping[str, Any]) -> bool:
         return False
     return bool(
         re.search(
-            r"(?:write_text|write_bytes|open\([^\n]*server\.json[^\n]*['\"][wa]|>>?\s*['\"]?server\.json|\b(?:mv|cp|tee|sed\s+-i)\b[^\n]*server\.json)",
+            r"(?:write_text|write_bytes|open\([^\n]*server\.json[^\n]*['\"][wa]|>>?\s*['\"]?(?:[^\s'\"]*/)?server\.json|\b(?:mv|cp|tee|sed\s+-i)\b[^\n]*server\.json)",
             active,
         )
     )
@@ -1888,6 +1957,8 @@ def _get_pinned_publisher_version(doc: Mapping[str, Any], job_def: Mapping[str, 
 
 
 def _require_safe_defaults(container: Mapping[str, Any], path: Path, context: str) -> None:
+    _require("working-directory" not in container,
+             f"{path}: {context} must use the default workspace working-directory")
     defaults = container.get("defaults")
     if defaults is None:
         return
@@ -1896,6 +1967,8 @@ def _require_safe_defaults(container: Mapping[str, Any], path: Path, context: st
     if run_defaults is None:
         return
     _require(isinstance(run_defaults, Mapping), f"{path}: {context} defaults.run must be a mapping")
+    _require("working-directory" not in run_defaults,
+             f"{path}: {context} must not set defaults.run.working-directory")
     shell = run_defaults.get("shell")
     if shell is not None:
         _require(
@@ -1909,37 +1982,35 @@ def validate_oidc_workflow(path: Path) -> None:
     doc = parse_yaml_safe(text)
     _require(isinstance(doc, dict), f"{path}: workflow root must be a YAML mapping")
     _require_safe_defaults(doc, path, "workflow")
+    _require("env" not in doc, f"{path}: workflow environment overrides are not allowed")
 
     # 0. Validate workflow triggers fail-closed (no PR/untrusted triggers; dry_run defaults to true).
     triggers = doc.get("on")
-    if triggers is not None:
-        _require(isinstance(triggers, dict) and bool(triggers), f"{path}: workflow 'on' triggers must be a mapping")
+    dry_run_type = "absent"
+    _require(isinstance(triggers, dict) and bool(triggers), f"{path}: workflow 'on' triggers must be a mapping")
+    _require(
+        set(triggers.keys()).issubset(ALLOWED_WORKFLOW_TRIGGERS),
+        f"{path}: disallowed workflow triggers {sorted(set(triggers.keys()) - ALLOWED_WORKFLOW_TRIGGERS)}",
+    )
+    if "push" in triggers:
+        push_cfg = triggers["push"]
+        _require(isinstance(push_cfg, dict), f"{path}: on.push must be a mapping")
+        _require("branches" not in push_cfg, f"{path}: on.push must not trigger on branches")
+        tags = push_cfg.get("tags")
         _require(
-            set(triggers.keys()).issubset(ALLOWED_WORKFLOW_TRIGGERS),
-            f"{path}: disallowed workflow triggers {sorted(set(triggers.keys()) - ALLOWED_WORKFLOW_TRIGGERS)}",
+            isinstance(tags, list) and bool(tags) and all(isinstance(t, str) and t.startswith("v") for t in tags),
+            f"{path}: on.push.tags must only match 'v*' release tags",
         )
-        if "push" in triggers:
-            push_cfg = triggers["push"]
-            _require(isinstance(push_cfg, dict), f"{path}: on.push must be a mapping")
-            _require("branches" not in push_cfg, f"{path}: on.push must not trigger on branches")
-            tags = push_cfg.get("tags")
-            _require(
-                isinstance(tags, list) and bool(tags) and all(isinstance(t, str) and t.startswith("v") for t in tags),
-                f"{path}: on.push.tags must only match 'v*' release tags",
-            )
-        if "workflow_dispatch" in triggers:
-            wd_cfg = triggers["workflow_dispatch"]
-            _require(isinstance(wd_cfg, dict), f"{path}: on.workflow_dispatch must be a mapping")
-            wd_inputs = wd_cfg.get("inputs")
-            _require(isinstance(wd_inputs, dict) and isinstance(wd_inputs.get("dry_run"), dict), f"{path}: workflow_dispatch must define dry_run input")
-            _require(wd_inputs["dry_run"].get("type") == "choice"
-                     and wd_inputs["dry_run"].get("options") == ["true", "false"]
-                     and wd_inputs["dry_run"].get("default") == "true",
-                     f"{path}: dry_run must be a string choice with a safe default")
-            _require(
-                wd_inputs["dry_run"].get("default") in ("true", True),
-                f"{path}: workflow_dispatch dry_run input must default to 'true'",
-            )
+    if "workflow_dispatch" in triggers:
+        wd_cfg = triggers["workflow_dispatch"]
+        _require(isinstance(wd_cfg, dict), f"{path}: on.workflow_dispatch must be a mapping")
+        wd_inputs = wd_cfg.get("inputs")
+        _require(isinstance(wd_inputs, dict) and isinstance(wd_inputs.get("dry_run"), dict), f"{path}: workflow_dispatch must define dry_run input")
+        _require(wd_inputs["dry_run"].get("type") == "choice"
+                 and wd_inputs["dry_run"].get("options") == ["true", "false"]
+                 and wd_inputs["dry_run"].get("default") == "true",
+                 f"{path}: dry_run must be a string choice with a safe default")
+        dry_run_type = wd_inputs["dry_run"]["type"]
 
     # 1. Top-level permissions must NEVER grant id-token: write or any write permission.
     top_perms = doc.get("permissions")
@@ -1996,6 +2067,8 @@ def validate_oidc_workflow(path: Path) -> None:
             f"{path}: validate job must not enable continue-on-error",
         )
     val_pub_version = _get_pinned_publisher_version(doc, val_job, path, "validate")
+    _require(val_job.get("env") == {"MCP_PUBLISHER_VERSION": val_pub_version},
+             f"{path}: validate job environment is not approved")
     val_steps = val_job.get("steps")
     _require(isinstance(val_steps, list) and bool(val_steps), f"{path}: validate job must define steps")
 
@@ -2010,21 +2083,31 @@ def validate_oidc_workflow(path: Path) -> None:
 
     for idx, step in enumerate(val_steps):
         _require(isinstance(step, dict), f"{path}: validate step {idx} must be a mapping")
+        _require_safe_defaults(step, path, f"validate step {idx}")
+        _require(("uses" in step) != ("run" in step)
+                 and ("uses" not in step or isinstance(step["uses"], str)),
+                 f"{path}: validate step {idx} must specify one action or script")
+        _require("env" not in step, f"{path}: validate step environment override is not approved")
         uses = step.get("uses")
         if isinstance(uses, str):
             repo, sha = uses.strip().split("@", 1)
+            _require_unconditional_step(step, path, "validate", "action")
+            _require(set(step) <= {"name", "uses", "with"}, f"{path}: unsupported validation action options")
             if repo == "sigstore/cosign-installer":
-                _require_unconditional_step(step, path, "validate", "cosign-installer step")
+                _require(val_cosign_install_idx is None and "with" not in step,
+                         f"{path}: expected one default cosign installation")
                 _require(
                     sha in APPROVED_PUBLISH_ACTIONS["sigstore/cosign-installer"],
                     f"{path}: validate job uses unreviewed sigstore/cosign-installer SHA {sha!r}",
                 )
-                if val_cosign_install_idx is None:
-                    val_cosign_install_idx = idx
+                val_cosign_install_idx = idx
             elif repo == "actions/upload-artifact":
-                _require_unconditional_step(step, path, "validate", "upload-artifact step")
+                _require(sha == "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+                         f"{path}: upload-artifact must use the reviewed SHA")
                 with_cfg = step.get("with")
                 _require(isinstance(with_cfg, dict), f"{path}: validate upload-artifact step requires 'with' mapping")
+                _require(set(with_cfg) == {"name", "path", "if-no-files-found"},
+                         f"{path}: unsupported upload-artifact inputs")
                 name_val = with_cfg.get("name")
                 path_val = with_cfg.get("path")
                 _require(
@@ -2043,6 +2126,17 @@ def validate_oidc_workflow(path: Path) -> None:
                 val_upload_idx = idx
                 upload_artifact_name = name_val
                 upload_artifact_path = path_val
+            elif repo == "actions/checkout":
+                _require(idx == 0 and sha == "3d3c42e5aac5ba805825da76410c181273ba90b1"
+                         and step.get("with") == {"persist-credentials": False}
+                         and step["with"]["persist-credentials"] is False,
+                         f"{path}: validation checkout must use the reviewed SHA and inputs")
+            elif repo == "actions/setup-python":
+                _require(idx == 1 and sha == "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+                         and step.get("with") == {"python-version": "3.12"},
+                         f"{path}: validation setup-python must use the reviewed SHA and inputs")
+            else:
+                raise ManifestValidationError(f"{path}: unapproved validation action {repo!r}")
             continue
 
         run_script = step.get("run")
@@ -2083,6 +2177,8 @@ def validate_oidc_workflow(path: Path) -> None:
         )
         if has_pub_verify_markers:
             _validate_publisher_verification_step(step, val_pub_version, path, "validate")
+            _require(val_verify_extract_idx is None and val_cosign_install_idx is not None,
+                     f"{path}: validate job must verify and extract once after installing cosign")
             val_verify_extract_idx = idx
 
         # Detect `./mcp-publisher validate server.json`.
@@ -2091,6 +2187,9 @@ def validate_oidc_workflow(path: Path) -> None:
         ]
         if pub_val_positions:
             _require_unconditional_step(step, path, "validate", "mcp-publisher validate step")
+            _require(len(pub_val_positions) == 1 and val_publisher_validate_idx is None
+                     and val_verify_extract_idx is not None,
+                     f"{path}: validate job must run publisher validation exactly once after extraction")
             first_pv = pub_val_positions[0]
             _require(
                 not stmts[first_pv].in_control_flow and not stmts[first_pv].suppressed,
@@ -2145,6 +2244,8 @@ def validate_oidc_workflow(path: Path) -> None:
             f"{path}: publish job must not enable continue-on-error",
         )
     pub_version = _get_pinned_publisher_version(doc, pub_job, path, "publish")
+    _require(pub_job.get("env") == {"MCP_PUBLISHER_VERSION": val_pub_version},
+             f"{path}: publish job environment is not approved")
     pub_perms = pub_job.get("permissions")
     _require(
         isinstance(pub_perms, dict)
@@ -2159,7 +2260,7 @@ def validate_oidc_workflow(path: Path) -> None:
 
     pub_if = pub_job.get("if")
     _require(isinstance(pub_if, str) and bool(pub_if.strip()), f"{path}: publish job requires explicit gating condition")
-    _validate_publish_if_expression(pub_if, path)
+    _validate_publish_if_expression(pub_if, path, dry_run_type=dry_run_type)
 
     pub_steps = pub_job.get("steps")
     _require(isinstance(pub_steps, list) and bool(pub_steps), f"{path}: publish job must define steps")
@@ -2190,13 +2291,20 @@ def validate_oidc_workflow(path: Path) -> None:
 
     for idx, step in enumerate(pub_steps):
         _require(isinstance(step, dict), f"{path}: publish step {idx} must be a mapping")
+        _require_safe_defaults(step, path, f"publish step {idx}")
+        _require(("uses" in step) != ("run" in step)
+                 and ("uses" not in step or isinstance(step["uses"], str)),
+                 f"{path}: publish step {idx} must specify one action or script")
         uses = step.get("uses")
         if isinstance(uses, str):
             repo, _sha = uses.strip().split("@", 1)
+            _require(set(step) <= {"name", "uses", "with"}, f"{path}: unsupported publish action options")
             if repo == "actions/download-artifact":
                 _require_unconditional_step(step, path, "publish", "download-artifact step")
                 with_cfg = step.get("with")
                 _require(isinstance(with_cfg, dict), f"{path}: publish download-artifact step requires 'with' mapping")
+                _require(set(with_cfg) == {"name", "path"},
+                         f"{path}: download must use the current run with only name and path")
                 dl_name = with_cfg.get("name")
                 dl_path = with_cfg.get("path")
                 _require(
@@ -2205,10 +2313,7 @@ def validate_oidc_workflow(path: Path) -> None:
                 )
                 _require(
                     isinstance(dl_path, str)
-                    and bool(dl_path)
-                    and not dl_path.startswith("/")
-                    and ".." not in Path(dl_path).parts
-                    and bool(SAFE_RELATIVE_PATH_RE.fullmatch(dl_path)),
+                    and dl_path == "validated-manifest",
                     f"{path}: publish download-artifact path must be a safe relative directory (got {dl_path!r})",
                 )
                 _require(pub_download_idx is None, f"{path}: publish job must download artifact once")
@@ -2217,8 +2322,9 @@ def validate_oidc_workflow(path: Path) -> None:
                 expected_pub_manifest = f"{pub_download_dir}/{upload_artifact_path}"
             elif repo == "sigstore/cosign-installer":
                 _require_unconditional_step(step, path, "publish", "cosign-installer step")
-                if pub_cosign_install_idx is None:
-                    pub_cosign_install_idx = idx
+                _require(pub_cosign_install_idx is None and "with" not in step,
+                         f"{path}: publish job must use one default cosign installation")
+                pub_cosign_install_idx = idx
             continue
 
         run_script = step.get("run")
@@ -2351,8 +2457,24 @@ def validate_oidc_workflow(path: Path) -> None:
         canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
+    # Only the reviewed version sync, local validator and action sequence can
+    # produce the approved artifact. Pin script contents, not YAML formatting.
+    _require(len(val_steps) == 8 and val_local_validate_indices == [3]
+             and val_cosign_install_idx == 4 and val_verify_extract_idx == 5
+             and val_steps[0].get("uses", "").startswith("actions/checkout@")
+             and val_steps[1].get("uses", "").startswith("actions/setup-python@")
+             and set(val_steps[2]) == {"name", "if", "run"}
+             and val_steps[2]["if"] == "startsWith(github.ref, 'refs/tags/v')"
+             and isinstance(val_steps[2]["run"], str)
+             and hashlib.sha256(val_steps[2]["run"].encode()).hexdigest()
+                 == "31dce6d33e003719de5350e123de583faa4d635266716e9223b963bf812668dc"
+             and val_steps[3]["run"].strip() == "set -euo pipefail\npython3 -I scripts/validate_mcp_manifests.py",
+             f"{path}: expected reviewed validation steps and inputs")
+    _require(len(pub_steps) == 6 and pub_download_idx == 0 and pub_cosign_install_idx == 1
+             and pub_verify_extract_idx == 2,
+             f"{path}: expected only reviewed publish operations")
     _require(needs_list == ["validate", "release-check"] and
-             digest(jobs.get("release-check")) == "e98ad551671821baf2d5a2791ecb36bcf4db29cd629c16cad241d8c4b4a7cc55",
+             digest(jobs.get("release-check")) == "4a4e8037155a7a844681a12bded47d6d5cb6aa3ca698e5436df2597585f06322",
              f"{path}: exact commit CI and protected release tag gate required")
     _require(val_publisher_validate_idx == val_verify_extract_idx + 1
              and val_upload_idx == val_publisher_validate_idx + 1
@@ -2362,7 +2484,7 @@ def validate_oidc_workflow(path: Path) -> None:
              and pub_publish_idx == pub_login_idx + 1
              and pub_publish_idx == len(pub_steps) - 1
              and digest([val_steps[-2:], val_job.get("outputs"), pub_steps[-3:]])
-                 == "19cb18be3f2cf8d4a5269dea38b4e9b32e503639ec8d8311b5c44962a2eee9f7",
+                 == "c3ea3048d2447e07bc0b2f32f3e6589c184e0cb42c61fbb1d8ee02d41741a9c4",
              f"{path}: validation, digest binding and publication must match the reviewed sequence")
 
     # 6. Disallow static token references in parsed non-comment workflow values.
@@ -2380,6 +2502,8 @@ _DOCKER_HEREDOC_RE = re.compile(r"(?<!<)<<(-)?(?:(['\"])([^'\"\s]+)\2|([A-Za-z_]
 
 def _extract_dockerfile_heredocs(instr: str, arg: str) -> list[tuple[bool, str]]:
     """Extract unquoted Dockerfile heredoc markers (`<<EOF`, `<<-EOF`, `<<"EOF"`, `<<'EOF'`)."""
+    if instr not in {"RUN", "COPY", "ADD"} or "<<" not in arg:
+        return []
     heredocs: list[tuple[bool, str]] = []
     in_single = False
     in_double = False
@@ -2411,25 +2535,27 @@ def _extract_dockerfile_heredocs(instr: str, arg: str) -> list[tuple[bool, str]]
             in_double = True
             i += 1
             continue
-        if ch == "<" and i + 1 < n and arg[i + 1] == "<" and (i + 2 >= n or arg[i + 2] != "<"):
-            # Allow optional space between `<<` and delimiter in RUN shell commands.
+        if arg.startswith("<<", i):
+            # Require a complete BuildKit token. Shell-only redirections with
+            # detached delimiters cannot consume Dockerfile instructions.
             m = _DOCKER_HEREDOC_RE.match(arg, i)
-            if not m and instr == "RUN":
-                m = _SHELL_HEREDOC_RE.match(arg, i)
-            if m:
-                strip_tabs = m.group(1) == "-"
-                delim = m.group(3) or m.group(4)
-                if delim:
-                    heredocs.append((strip_tabs, delim))
-                i = m.end()
-                continue
+            if (m is None or (i and arg[i - 1] not in " \t")
+                    or (m.end() < n and arg[m.end()] not in " \t")):
+                raise ManifestValidationError("Ambiguous Dockerfile heredoc marker")
+            delim = m.group(3) or m.group(4)
+            _require(bool(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.-]*", delim)),
+                     "Unsupported Dockerfile heredoc delimiter")
+            heredocs.append((m.group(1) == "-", delim))
+            i = m.end()
+            continue
         i += 1
+    _require(not in_single and not in_double, "Ambiguous quoting in Dockerfile heredoc")
     return heredocs
 
 
 def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
     """Parse active Dockerfile instructions using LF/CRLF lines, parser directives, and heredocs."""
-    raw_lines = _split_physical_lines(text, context="Dockerfile")
+    raw_lines = _split_physical_lines(text.removeprefix("\ufeff"), context="Dockerfile")
     n = len(raw_lines)
     i = 0
 
@@ -2440,6 +2566,9 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
             break
         directive = m.group(1).lower()
         value = m.group(2)
+        # This catalog uses the built-in frontend. No external frontend
+        # digest has been approved, including one supplied via a tag.
+        _require(directive != "syntax", "Unsupported Dockerfile syntax directive")
         if directive == "escape":
             _require(
                 value == "\\",
@@ -2453,14 +2582,16 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
         raw_line = raw_lines[i]
         i += 1
         stripped = raw_line.strip(" \t")
-        if not buf and (not stripped or stripped.startswith("#")):
-            continue
-        if buf and (not stripped or stripped.startswith("#")):
+        if not stripped or stripped.startswith("#"):
             continue
         rstripped = raw_line.rstrip(" \t")
-        if rstripped.endswith("\\"):
-            buf += rstripped[:-1] + " "
+        # Continuation removes the escaped newline, not the next line's
+        # indentation. Two backslashes end a physical line literally.
+        escapes = len(rstripped) - len(rstripped.rstrip("\\"))
+        if escapes == 1:
+            buf += rstripped[:-1]
             continue
+        _require(escapes <= 2, "Ambiguous Dockerfile continuation")
         full = (buf + raw_line).strip(" \t")
         buf = ""
         if not full or full.startswith("#"):
@@ -2482,9 +2613,7 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
                     break
             _require(closed, f"Unterminated Dockerfile heredoc {delim!r}")
 
-    if buf.strip(" \t"):
-        parts = re.split(r"[ \t]+", buf.strip(" \t"), maxsplit=1)
-        instructions.append((parts[0].upper(), parts[1].strip(" \t") if len(parts) > 1 else ""))
+    _require(not buf, "Unterminated Dockerfile continuation")
     return instructions
 
 
@@ -2496,10 +2625,17 @@ def _substitute_docker_args(value: str, args_map: Mapping[str, str]) -> str:
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _repl, value)
 
 
+def _docker_scope(raw: str, values: Mapping[str, str]) -> Mapping[str, str]:
+    # shlex removes quotation and escaping. Keep literal or ambiguous dollar
+    # references unresolved rather than treating them as verified defaults.
+    return {} if "'" in raw or "\\" in raw else values
+
+
 def _parse_dockerfile_env(arg: str, stage_args: Mapping[str, str], dockerfile: Path) -> list[tuple[str, str]]:
     """Parse both Docker ENV syntaxes (`ENV K=V ...` and legacy `ENV K V`) in instruction order."""
     s = arg.strip(" \t")
     _require(bool(s), f"{dockerfile}: empty ENV instruction")
+    stage_args = _docker_scope(s, stage_args)
 
     # Determine whether the first token contains an unquoted `=`.
     in_single = False
@@ -2585,7 +2721,7 @@ def _validate_dockerfile_entrypoint(raw_entrypoint: str | None, dockerfile: Path
 
 
 def validate_dockerfile_hardening(dockerfile: Path) -> None:
-    instructions = parse_dockerfile_instructions(dockerfile.read_text(encoding="utf-8"))
+    instructions = parse_dockerfile_instructions(dockerfile.read_bytes().decode("utf-8"))
     _require(bool(instructions), f"{dockerfile}: Dockerfile contains no active instructions")
 
     global_args: dict[str, str] = {}
@@ -2594,14 +2730,20 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
 
     for instr, arg in instructions:
         if instr == "ARG":
-            if "=" in arg:
-                k, v = arg.split("=", 1)
-                k = k.strip(" \t")
-                v = v.strip(" \t").strip('"').strip("'")
-                if current_stage is None:
-                    global_args[k] = v
-                else:
-                    current_stage["args"][k] = v
+            key, separator, value = arg.partition("=")
+            _require(bool(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key)),
+                     f"{dockerfile}: unsupported ARG declaration")
+            scope = global_args if current_stage is None else current_stage["args"]
+            if separator:
+                try:
+                    defaults = shlex.split(value, posix=True)
+                except ValueError as exc:
+                    raise ManifestValidationError(f"{dockerfile}: malformed ARG default") from exc
+                _require(len(defaults) <= 1, f"{dockerfile}: unsupported ARG default")
+                visible = scope if current_stage is None else {**scope, **current_stage["env"]}
+                scope[key] = _substitute_docker_args(defaults[0] if defaults else "", _docker_scope(value, visible))
+            elif current_stage is not None and key in global_args:
+                scope[key] = global_args[key]
         elif instr == "FROM":
             try:
                 tokens = shlex.split(arg, posix=True)
@@ -2610,7 +2752,8 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
             image_tokens = [tok for tok in tokens if not tok.startswith("--")]
             _require(bool(image_tokens), f"{dockerfile}: FROM missing base image")
             raw_image = image_tokens[0]
-            resolved_image = _substitute_docker_args(raw_image, global_args)
+            resolved_image = _substitute_docker_args(raw_image, _docker_scope(arg, global_args))
+            _require("$" not in resolved_image, f"{dockerfile}: unresolved FROM image")
             stage_name = ""
             for idx, tok in enumerate(image_tokens):
                 if tok.upper() == "AS" and idx + 1 < len(image_tokens):
@@ -2619,7 +2762,8 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
             current_stage = {
                 "name": stage_name,
                 "image": resolved_image,
-                "args": dict(global_args),
+                # Pre-FROM arguments must be redeclared inside a stage.
+                "args": {},
                 "env": {},
                 "user": None,
                 "entrypoint": None,
@@ -2627,7 +2771,10 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
             stages.append(current_stage)
         elif current_stage is not None:
             if instr == "ENV":
-                for ek, ev in _parse_dockerfile_env(arg, current_stage["args"], dockerfile):
+                visible = {**current_stage["args"], **current_stage["env"]}
+                for ek, ev in _parse_dockerfile_env(arg, visible, dockerfile):
+                    if ek == "PYTHONDONTWRITEBYTECODE":
+                        _require("$" not in ev, f"{dockerfile}: unresolved ENV PYTHONDONTWRITEBYTECODE")
                     current_stage["env"][ek] = ev
             elif instr == "USER":
                 current_stage["user"] = arg.strip(" \t")
@@ -2658,6 +2805,13 @@ def validate_dockerfile_hardening(dockerfile: Path) -> None:
     _validate_dockerfile_entrypoint(final_stage["entrypoint"], dockerfile)
 
 
+# Bump the revision and digest together after verifying the Dockerfile blob
+# at the new revision. Validation does not require a network or git checkout.
+_DOCKER_REVIEWED_SOURCE = {
+    "00af1079a269c67635e60cee38929771dc42b8d7": "6a4de09359d6125f1451c4809225c4fdc2eb6379142754af0cf88f3ddcfc7fb9",
+}
+
+
 def validate_docker_server_yaml(server_yaml: Path) -> None:
     doc = parse_yaml_safe(server_yaml.read_bytes().decode("utf-8"))
     _require(isinstance(doc, dict), f"{server_yaml}: root must be a YAML mapping")
@@ -2672,6 +2826,11 @@ def validate_docker_server_yaml(server_yaml: Path) -> None:
 
     source = doc.get("source")
     _require(isinstance(source, dict), f"{server_yaml}: missing source mapping")
+    _require(
+        source.get("project") == "https://github.com/Quorum-Proof/quorumproof-verify"
+        and source.get("branch") == "main",
+        f"{server_yaml}: source must reference the canonical repository and branch",
+    )
     _require(
         source.get("dockerfile") == "deploy/docker-mcp/Dockerfile",
         f"{server_yaml}: source.dockerfile must be 'deploy/docker-mcp/Dockerfile'",
@@ -2718,6 +2877,14 @@ def validate_docker_server_yaml(server_yaml: Path) -> None:
                         isinstance(prop_def["default"], str) and bool(prop_def["default"].strip()),
                         f"{server_yaml}: volume parameter {param_name!r} cannot have empty default",
                     )
+
+    _require(commit in _DOCKER_REVIEWED_SOURCE, f"{server_yaml}: source.commit is not a reviewed revision")
+    dockerfile = server_yaml.with_name("Dockerfile")
+    _require(dockerfile.is_file() and not dockerfile.is_symlink(),
+             f"{server_yaml}: missing reviewed Dockerfile")
+    raw = dockerfile.read_bytes().replace(b"\r\n", b"\n")
+    _require(b"\r" not in raw and hashlib.sha256(raw).hexdigest() == _DOCKER_REVIEWED_SOURCE[commit],
+             f"{server_yaml}: Dockerfile does not match the reviewed source.commit")
 
 
 def validate_action_yml(action_yml: Path) -> None:
@@ -2801,32 +2968,60 @@ def _extract_mcp_server_tools_static(mcp_server_py: Path) -> list[dict[str, Any]
     except (OSError, SyntaxError) as exc:
         raise ManifestValidationError(f"{mcp_server_py}: failed to parse MCP server source: {exc}") from exc
 
-    constants: dict[str, Any] = {}
-    tools_value: Any = None
-    found_tools = False
-
+    # Only declarations reachable from TOOLS are part of the catalog. Resolve
+    # them in source order and allow a single binding per referenced name.
+    bindings: dict[str, list[tuple[ast.Name, ast.expr]]] = {}
     for stmt in tree.body:
-        target_name: str | None = None
-        value_node: ast.AST | None = None
-        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            target_name = stmt.target.id
-            value_node = stmt.value
-        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            target_name = stmt.targets[0].id
-            value_node = stmt.value
-
-        if target_name is None or value_node is None:
-            continue
-        if target_name == "TOOLS":
-            tools_value = _eval_static_ast_node(value_node, constants, mcp_server_py)
-            found_tools = True
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target = stmt.target
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
         else:
-            try:
-                constants[target_name] = _eval_static_ast_node(value_node, constants, mcp_server_py)
-            except ManifestValidationError:
-                continue
+            continue
+        if isinstance(target, ast.Name):
+            bindings.setdefault(target.id, []).append((target, stmt.value))
 
-    _require(found_tools and isinstance(tools_value, list), f"{mcp_server_py}: missing static TOOLS list")
+    constants: dict[str, Any] = {}
+    permitted: set[ast.AST] = set()
+
+    def resolve(name: str, before: int) -> None:
+        options = bindings.get(name, [])
+        _require(len(options) == 1, f"{mcp_server_py}: expected one static binding for {name}")
+        target, value = options[0]
+        _require(target.lineno < before, f"{mcp_server_py}: unresolved static name {name}")
+        if name in constants:
+            return
+        permitted.add(target)
+        for ref in ast.walk(value):
+            if isinstance(ref, (ast.Call, ast.Attribute, ast.Subscript, ast.comprehension)):
+                raise ManifestValidationError(
+                    f"{mcp_server_py}: unsupported non-declarative AST node {type(ref).__name__}"
+                )
+            if isinstance(ref, ast.Name):
+                resolve(ref.id, target.lineno)
+                permitted.add(ref)
+        constants[name] = _eval_static_ast_node(value, constants, mcp_server_py)
+
+    resolve("TOOLS", len(source.splitlines()) + 1)
+    # The sole runtime use is a literal response to tools/list. Do not
+    # interpret Python calls, aliases or mutations as declarative data.
+    for ret in ast.walk(tree):
+        if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Dict):
+            for key, result in zip(ret.value.keys, ret.value.values):
+                if isinstance(key, ast.Constant) and key.value == "result" and isinstance(result, ast.Dict):
+                    for subkey, value in zip(result.keys, result.values):
+                        if isinstance(subkey, ast.Constant) and subkey.value == "tools" and isinstance(value, ast.Name) and value.id == "TOOLS":
+                            permitted.add(value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in constants:
+            _require(node in permitted, f"{mcp_server_py}: non-declarative reference to {node.id}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _require(node.name not in constants, f"{mcp_server_py}: redefined {node.name}")
+        elif isinstance(node, ast.alias):
+            symbol = node.asname or node.name.split(".")[0]
+            _require(symbol != "*" and symbol not in constants, f"{mcp_server_py}: ambiguous import {symbol}")
+    tools_value = constants["TOOLS"]
+    _require(isinstance(tools_value, list), f"{mcp_server_py}: missing static TOOLS list")
     for entry in tools_value:
         _require(
             isinstance(entry, dict) and isinstance(entry.get("name"), str) and bool(entry["name"].strip()),
@@ -2854,7 +3049,7 @@ def validate_docker_mcp_catalog(repo_root: Path) -> None:
     )
     for item, src_tool in zip(tools, mcp_tools):
         _require(isinstance(item, dict), f"{tools_json}: tool entry must be object")
-        _require(isinstance(item.get("description"), str) and bool(item["description"]), f"{tools_json}: missing description")
+        _require(isinstance(item.get("description"), str) and bool(item["description"].strip()), f"{tools_json}: missing description")
         _require(isinstance(item.get("arguments"), list), f"{tools_json}: arguments must be list")
         arg_names: list[str] = []
         for arg in item["arguments"]:
@@ -2865,13 +3060,24 @@ def validate_docker_mcp_catalog(repo_root: Path) -> None:
                 f"{tools_json}: invalid arg schema",
             )
             arg_names.append(arg["name"])
-        input_schema = src_tool.get("inputSchema")
-        if isinstance(input_schema, dict) and isinstance(input_schema.get("properties"), dict):
-            expected_args = list(input_schema["properties"].keys())
-            _require(
-                arg_names == expected_args,
-                f"{tools_json}: tool {item['name']!r} arguments {arg_names} != mcp_server schema {expected_args}",
-            )
+        schema = src_tool.get("inputSchema")
+        context = f"{tools_json}: tool {item['name']!r}"
+        _require(isinstance(schema, dict) and schema.get("type") == "object", f"{context}: invalid inputSchema")
+        props = schema.get("properties", {} if schema.get("additionalProperties") is False else None)
+        _require(isinstance(props, dict), f"{context}: missing or malformed properties")
+        _require(arg_names == list(props), f"{context}: arguments {arg_names} != mcp_server schema {list(props)}")
+        for arg in item["arguments"]:
+            spec = props[arg["name"]]
+            _require(isinstance(spec, dict), f"{context}: invalid property")
+            kind = spec.get("type")
+            _require(kind in ("integer", "number", "boolean", "string", "array", "object")
+                     and arg["type"] == kind, f"{context}: incompatible type for {arg['name']}")
+
+
+def _check_readme_marker(readme: str) -> None:
+    markers = re.findall(r"(?<![\w-])mcp-name:[ \t]*([^\s`]+)", readme)
+    _require(markers == ["io.github.Quorum-Proof/quorumproof-verify"],
+             "README.md must contain the exact PyPI Official MCP Registry linkage marker")
 
 
 def validate_repo(repo_root: Path) -> None:
@@ -2883,10 +3089,7 @@ def validate_repo(repo_root: Path) -> None:
     validate_docker_mcp_catalog(repo_root)
     validate_action_yml(repo_root / "action.yml")
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
-    _require(
-        "mcp-name: io.github.Quorum-Proof/quorumproof-verify" in readme,
-        "README.md must contain PyPI Official MCP Registry linkage marker",
-    )
+    _check_readme_marker(readme)
 
 
 def main() -> int:

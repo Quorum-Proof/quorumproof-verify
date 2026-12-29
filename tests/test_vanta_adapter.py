@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import urllib.response
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -67,6 +67,8 @@ def _eval_vanta_pass_condition(
 
     def _resolve_operand(token: str) -> tuple[bool, Any]:
         tok = token.strip()
+        if tok == "[]":
+            return True, []
         if tok == "true":
             return True, True
         if tok == "false":
@@ -134,6 +136,21 @@ def _make_signed_summary(**overrides: Any) -> adapter.VerifiedBundleSummary:
 
 
 class TestVantaQpbAdapter(unittest.TestCase):
+    def assert_unassessed(self, props: dict[str, Any]) -> None:
+        self.assertEqual(props["controlAssessment"], "UNASSESSED")
+        self.assertEqual(props["mappedControls"], adapter.CONTROL_IDS)
+        for key in ("pcaobAs2201Compliant", "sox404ItgcCompliant", "soc2Cc81Compliant"):
+            self.assertNotIn(key, props)
+
+    def test_one_passing_release_check_never_certifies_frameworks(self) -> None:
+        verified = _make_signed_summary(total_checks=1, matched_checks=1)
+        props = adapter.build_vanta_custom_resource_payload(verified)["resources"][0]["customProperties"]
+        self.assertIs(props["releaseApproved"], True)
+        self.assert_unassessed(props)
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))["customPropertiesSchema"]
+        self.assertFalse({k for k, v in schema.items() if v["required"]} - props.keys())
+        self.assertFalse(props.keys() - schema.keys())
+
     def test_binding_and_transport_regressions(self) -> None:
         from unittest.mock import patch
         summary = _make_signed_summary(authenticated_release_ref="actual")
@@ -169,7 +186,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.tampered_bundle = FIXTURES_DIR / "tampered_bundle"
 
     @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
-    def test_pass_signed_bundle_maps_compliant_sox_and_soc2_controls(self) -> None:
+    def test_signed_release_maps_controls_without_claiming_compliance(self) -> None:
         verified = adapter.verify_bundle_offline(self.pass_bundle, pubkey_path=self.pubkey)
         self.assertEqual(verified.verdict, "PASS_READY_FOR_RELEASE")
         self.assertTrue(verified.signature_verified)
@@ -197,9 +214,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         props = resource["customProperties"]
         self.assertIs(props["releaseApproved"], True)
         self.assertIs(props["signatureVerified"], True)
-        self.assertIs(props["pcaobAs2201Compliant"], True)
-        self.assertIs(props["sox404ItgcCompliant"], True)
-        self.assertIs(props["soc2Cc81Compliant"], True)
+        self.assert_unassessed(props)
         self.assertEqual(props["releaseRef"], "rel-pass-01")
         self.assertEqual(props["environment"], "synthetic_offline_zero_egress")
         self.assertEqual(props["driftChecks"], 0)
@@ -241,7 +256,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertEqual(ctx_chain.exception.code, "RELEASE_REF_MISMATCH")
 
     @unittest.skipUnless(HAS_CRYPTOGRAPHY, "optional cryptography extra not installed")
-    def test_hold_signed_bundle_authenticates_non_compliant_discrepancies(self) -> None:
+    def test_hold_signed_bundle_authenticates_discrepancies(self) -> None:
         verified = adapter.verify_bundle_offline(self.hold_bundle, pubkey_path=self.pubkey)
         self.assertEqual(verified.verdict, "HOLD_REGRESSION_DETECTED")
         self.assertTrue(verified.signature_verified)
@@ -256,9 +271,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         props = payload["resources"][0]["customProperties"]
         self.assertIs(props["releaseApproved"], False)
         self.assertIs(props["signatureVerified"], True)
-        self.assertIs(props["pcaobAs2201Compliant"], False)
-        self.assertIs(props["sox404ItgcCompliant"], False)
-        self.assertIs(props["soc2Cc81Compliant"], False)
+        self.assert_unassessed(props)
         self.assertEqual(props["failedRecordIds"], ["SO-5103", "SO-5104", "SO-5106"])
         self.assertEqual(props["releaseRef"], verified.source_snapshot_sha256)
         self.assertEqual(props["environment"], "synthetic_offline_zero_egress")
@@ -547,9 +560,9 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 adapter._parse_single_verifier_json(bad_raw)
             self.assertEqual(ctx.exception.code, "VERIFIER_OUTPUT_INVALID")
 
-    def test_llm_call_count_required_and_enforced_in_compliance_flags(self) -> None:
+    def test_llm_call_count_required_and_enforced_for_release(self) -> None:
         # Regression test (Finding 10): missing llm_calls_in_verdict_path fails closed;
-        # nonzero count forces releaseApproved and PCAOB/SOX/SOC2 compliance flags to False.
+        # Nonzero counts prevent approval and cannot establish framework compliance.
         with tempfile.TemporaryDirectory() as tmp:
             copy_dir = Path(tmp) / "no_llm_field"
             shutil.copytree(self.pass_bundle, copy_dir)
@@ -589,9 +602,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         payload = adapter.build_vanta_custom_resource_payload(nonzero_summary)
         props = payload["resources"][0]["customProperties"]
         self.assertIs(props["releaseApproved"], False)
-        self.assertIs(props["pcaobAs2201Compliant"], False)
-        self.assertIs(props["sox404ItgcCompliant"], False)
-        self.assertIs(props["soc2Cc81Compliant"], False)
+        self.assert_unassessed(props)
 
     def test_contradictory_verdict_and_bundle_verdict_rejected_fail_closed(self) -> None:
         # Regression test: PASS_READY_FOR_RELEASE paired with HOLD_REGRESSION_DETECTED
@@ -654,8 +665,8 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 summary = _make_signed_summary(net_delta_cents=net, abs_delta_cents=absolute)
                 payload = adapter.build_vanta_custom_resource_payload(summary)
                 props = payload["resources"][0]["customProperties"]
-                for field in ("releaseApproved", "pcaobAs2201Compliant", "sox404ItgcCompliant", "soc2Cc81Compliant"):
-                    self.assertIs(props[field], False, field)
+                self.assertIs(props["releaseApproved"], False)
+                self.assert_unassessed(props)
 
     def test_invalid_arithmetic_rejected_before_approval(self) -> None:
         import quorumproof_verify.cli as qp_cli
@@ -752,9 +763,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         payload = adapter.build_vanta_custom_resource_payload(zero_summary)
         props = payload["resources"][0]["customProperties"]
         self.assertIs(props["releaseApproved"], False)
-        self.assertIs(props["pcaobAs2201Compliant"], False)
-        self.assertIs(props["sox404ItgcCompliant"], False)
-        self.assertIs(props["soc2Cc81Compliant"], False)
+        self.assert_unassessed(props)
 
         # Inconsistent counts (matched_checks + drift_checks != total_checks) fail closed
         inconsistent_summary = _make_signed_summary(
@@ -1083,11 +1092,17 @@ class TestVantaQpbAdapter(unittest.TestCase):
             # Valid matching production record passes
             self.assertTrue(_eval_vanta_pass_condition(cond, valid_props, expected_meta))
 
-            # Conflicting approval/signature/drift/check/LLM values fail even if soc2Cc81Compliant & verdict pass
+            # Evidence inconsistencies are independently disqualifying.
             for mutation in (
                 {"releaseApproved": False},
                 {"signatureVerified": False},
                 {"driftChecks": 1},
+                {"failedRecordIds": ["row-1"]},
+                {"failedRecordIds": ""},
+                {"netDeltaCents": 1},
+                {"netDeltaCents": -1},
+                {"absDeltaCents": 2},
+                {"absDeltaCents": False},
                 {"totalChecks": 0, "matchedChecks": 0},
                 {"matchedChecks": 1},
                 {"llmCallsInVerdictPath": 1},
@@ -1101,6 +1116,24 @@ class TestVantaQpbAdapter(unittest.TestCase):
                     _eval_vanta_pass_condition(cond, mutated, expected_meta),
                     f"{test_def['name']} unexpectedly passed for {mutation!r}",
                 )
+
+            for field in ("failedRecordIds", "netDeltaCents", "absDeltaCents"):
+                missing = {k: v for k, v in valid_props.items() if k != field}
+                self.assertFalse(_eval_vanta_pass_condition(cond, missing, expected_meta))
+
+            for prop, meta in (
+                ("environment", "expectedProductionEnvironment"),
+                ("releaseRef", "expectedReleaseRef"),
+            ):
+                with self.subTest(gate=test_def["name"], field=prop):
+                    empty_props = {**valid_props, prop: ""}
+                    empty_meta = {**expected_meta, meta: ""}
+                    self.assertFalse(_eval_vanta_pass_condition(cond, empty_props, empty_meta))
+                    no_props = {k: v for k, v in valid_props.items() if k != prop}
+                    no_meta = {k: v for k, v in expected_meta.items() if k != meta}
+                    self.assertFalse(_eval_vanta_pass_condition(cond, no_props, no_meta))
+                    self.assertFalse(_eval_vanta_pass_condition(cond, no_props, expected_meta))
+                    self.assertFalse(_eval_vanta_pass_condition(cond, valid_props, no_meta))
 
             # Missing or empty trusted deployment metadata bindings fail closed
             for bad_meta in (
@@ -1120,6 +1153,34 @@ class TestVantaQpbAdapter(unittest.TestCase):
                     _eval_vanta_pass_condition(cond, valid_props, bad_meta),
                     f"{test_def['name']} unexpectedly passed with missing binding {bad_meta!r}",
                 )
+
+    def test_zip_format_and_lzma_errors_are_structured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "unsupported.qpb"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("MANIFEST.sha256", "sample")
+            data = bytearray(archive.read_bytes())
+            # Central directory version-needed byte.
+            data[data.index(b"PK\x01\x02") + 6] = 255
+            archive.write_bytes(data)
+            with self.assertRaises(NotImplementedError):
+                zipfile.ZipFile(archive).close()
+            with self.assertRaises(adapter.BundleVerificationError) as invalid:
+                adapter.verify_bundle_offline(archive, pubkey_path=None, require_signature=False)
+            self.assertEqual((invalid.exception.code, invalid.exception.exit_code), ("ARCHIVE_INVALID", 3))
+
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_LZMA) as zf:
+                zf.writestr("MANIFEST.sha256", "sample")
+            # Corrupt the LZMA filter properties without disturbing ZIP headers.
+            data = bytearray(archive.read_bytes())
+            name_len, extra_len = struct.unpack_from("<HH", data, 26)
+            data[30 + name_len + extra_len + 4] = 255
+            archive.write_bytes(data)
+            with zipfile.ZipFile(archive) as zf, self.assertRaises(adapter.lzma.LZMAError):
+                zf.read("MANIFEST.sha256")
+            with self.assertRaises(adapter.BundleVerificationError) as corrupt:
+                adapter.verify_bundle_offline(archive, pubkey_path=None, require_signature=False)
+            self.assertEqual((corrupt.exception.code, corrupt.exception.exit_code), ("ARCHIVE_CORRUPTED", 3))
 
     def test_qpb_zip_slip_duplicate_members_and_corrupted_member_handled(self) -> None:
         # Regression tests (Findings 12 & 13)
@@ -1252,6 +1313,59 @@ class TestVantaQpbAdapter(unittest.TestCase):
             self.assertEqual(out_lh["status"], "rejected_fail_closed")
             self.assertEqual(out_lh["error"], "ARCHIVE_CORRUPTED")
 
+    def test_ambiguous_trusted_release_maps_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "map.json"
+            for data in (
+                '{"r1": {}, "r1": {}}',
+                '{"r1": {"manifest_sha256": "a", "manifest_sha256": "b"}}',
+                '{"r1": {"environment": "stage", "environment": "prod"}}',
+            ):
+                with self.subTest(data=data), self.assertRaises(adapter.BundleVerificationError) as cm:
+                    path.write_text(data, encoding="utf-8")
+                    adapter._load_trusted_release_map(path)
+                self.assertEqual(cm.exception.code, "RELEASE_MAP_INVALID")
+            path.write_text('{"r1":{"environment":"prod"}}', encoding="utf-8")
+            self.assertEqual(adapter._load_trusted_release_map(path), {"r1": {"environment": "prod"}})
+
+    def test_resource_id_is_one_path_segment(self) -> None:
+        for bad in (".", "..", " .. ", "%2e", "/", "a/b", "a?b", "a#b", "a b", "a\\b"):
+            with self.subTest(resource_id=bad), self.assertRaises(adapter.VantaTransportError):
+                adapter.resolve_vanta_endpoints(custom_resource_id=bad)
+        valid = "qp-release_evidence.v1"
+        self.assertTrue(adapter.resolve_vanta_endpoints(custom_resource_id=valid)[2].endswith("/" + valid))
+
+    def test_cli_mode_default_and_explicit_flags(self) -> None:
+        parser = adapter._build_parser()
+        base = ["--bundle", "synthetic"]
+        for flags, live in [([], False), (["--dry-run"], False), (["--live"], True)]:
+            with self.subTest(flags=flags):
+                self.assertIs(parser.parse_args(base + flags).live, live)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as conflict:
+            parser.parse_args(base + ["--live", "--dry-run"])
+        self.assertEqual(conflict.exception.code, 2)
+
+    def test_live_requires_signed_evidence_before_transport(self) -> None:
+        for flags in (["--allow-unsigned"], []):
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(adapter, "verify_bundle_offline") as verify,
+                mock.patch.object(adapter, "fetch_vanta_access_token") as oauth,
+                mock.patch.object(adapter, "push_vanta_custom_resources") as put,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                verify.return_value = _make_signed_summary(signature_verified=False)
+                rc = adapter.main(["--bundle", "synthetic", "--live", *flags])
+                self.assertEqual(rc, 3)
+                self.assertEqual(json.loads(out.getvalue())["error"], "SIGNATURE_REQUIRED")
+                if flags:
+                    verify.assert_not_called()
+                else:
+                    self.assertIs(verify.call_args.kwargs["require_signature"], True)
+                oauth.assert_not_called()
+                put.assert_not_called()
+
     def test_vanta_origin_allowlist_no_io_and_no_redirects(self) -> None:
         # Regression tests (Findings 8 & 29): mock I/O boundary and verify ZERO requests
         # occur for untrusted schemes, hosts, paths, ports, userinfo, or queries.
@@ -1302,13 +1416,14 @@ class TestVantaQpbAdapter(unittest.TestCase):
         # Default transport must install _NoRedirectHandler and reject 302 redirects
         # without issuing a second request.
         redirect_calls: list[str] = []
+        response_stream = io.BytesIO()
 
         def fake_https_open(_handler: Any, outgoing_req: urllib.request.Request) -> Any:
             redirect_calls.append(outgoing_req.full_url)
             hdrs = Message()
             hdrs["Location"] = "https://evil.example/steal"
             resp = urllib.response.addinfourl(
-                io.BytesIO(b""), hdrs, outgoing_req.full_url, code=302
+                response_stream, hdrs, outgoing_req.full_url, code=302
             )
             resp.msg = "Found"
             return resp
@@ -1321,6 +1436,17 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 adapter._default_urlopen_transport(req, 5.0)
         self.assertIn("redirect", str(ctx_redir.exception).lower())
         self.assertEqual(redirect_calls, ["https://api.vanta.com/oauth/token"])
+        self.assertTrue(response_stream.closed)
+
+    def test_rejected_redirects_always_close_the_response(self) -> None:
+        req = urllib.request.Request(adapter.DEFAULT_TOKEN_URL)
+        handler = adapter._NoRedirectHandler()
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                stream = io.BytesIO()
+                with self.assertRaises(adapter.VantaTransportError):
+                    getattr(handler, f"http_error_{code}")(req, stream, code, "Redirect", {})
+                self.assertTrue(stream.closed)
 
     def test_http_error_redacts_body_and_sensitive_url_components(self) -> None:
         # Regression test (Finding 11): raw response bodies and resource IDs never leak to logs.
@@ -1340,6 +1466,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=http_err):
             with self.assertRaises(adapter.VantaTransportError) as ctx:
                 adapter._default_urlopen_transport(req, 5.0)
+        self.assertTrue(http_err.closed)
         msg = str(ctx.exception)
         self.assertIn("HTTP 403", msg)
         self.assertIn("https://api.vanta.com/v1/resources/custom-resources/<redacted>", msg)

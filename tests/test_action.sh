@@ -12,6 +12,47 @@ unset QP_BUNDLE_DIR QP_PUBKEY QP_ALLOW_LEGACY_SIG QP_ALLOW_UNSIGNED QP_FAIL_ON_H
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+# Only materialize ordinary files into new, private fixture directories.
+copy_fixture() {
+  "${PYTHON_BIN}" -I - "$@" <<'COPY'
+import os, pathlib, stat, sys
+src, target = map(pathlib.Path, sys.argv[1:3])
+exclude = set(sys.argv[3:])
+if not stat.S_ISDIR(src.lstat().st_mode):
+    raise ValueError("fixture root must be a real directory")
+target.mkdir(mode=0o700, exist_ok=False)
+fd = os.open(src, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for name in os.listdir(fd):
+        if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            raise ValueError("fixture entries must be regular files")
+        if name not in exclude:
+            raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(raw, "rb") as reader:
+                if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                    raise ValueError("fixture changed during copy")
+                with (target / name).open("xb") as out:
+                    out.write(reader.read())
+finally:
+    os.close(fd)
+COPY
+}
+
+# Neither a linked root nor a linked entry may be copied into a mutation test.
+mkdir "${TMP_DIR}/fake"
+printf 'unchanged' > "${TMP_DIR}/outside"
+ln -s "${TMP_DIR}/fake" "${TMP_DIR}/linked-root"
+for src in linked-root fake; do
+  if [[ "${src}" == fake ]]; then
+    ln -s "${TMP_DIR}/outside" "${TMP_DIR}/fake/MANIFEST.sha256"
+  fi
+  if copy_fixture "${TMP_DIR}/${src}" "${TMP_DIR}/copy-${src}" MANIFEST.sha256 2>/dev/null; then
+    echo "Expected linked fixture to be rejected" >&2
+    exit 1
+  fi
+done
+test "$(cat "${TMP_DIR}/outside")" = unchanged
+
 assert_single_output() {
   local file="$1"
   local key="$2"
@@ -188,7 +229,7 @@ echo "TAMPERED bundle fail-closed (DIGEST_MISMATCH, exit 3): OK"
 
 echo "=== 3b. Test TAMPERED bundle with rewritten MANIFEST.sha256 (expect CHECK_HASH_MISMATCH, exit 3) ==="
 REWRITTEN_DIR="${TMP_DIR}/tampered_rewritten_manifest"
-cp -R "${FIXTURES_DIR}/tampered_bundle" "${REWRITTEN_DIR}"
+copy_fixture "${FIXTURES_DIR}/tampered_bundle" "${REWRITTEN_DIR}" MANIFEST.sha256
 "${PYTHON_BIN}" -I - "${REWRITTEN_DIR}" <<'PY'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -222,6 +263,29 @@ assert_single_output "${OUT_CHAIN}" "verifier_exit_code" "3"
 assert_single_output "${OUT_CHAIN}" "exit_code" "3"
 grep -Fq 'CHECK_HASH_MISMATCH' "${SUM_CHAIN}"
 echo "Rewritten-manifest tamper fail-closed (CHECK_HASH_MISMATCH, exit 3): OK"
+
+echo "Checking signed PASS against an unrelated public key"
+"${PYTHON_BIN}" -I - "${TMP_DIR}/other-public.pem" <<'KEY'
+import pathlib, sys
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+public = Ed25519PrivateKey.generate().public_key()
+pathlib.Path(sys.argv[1]).write_bytes(public.public_bytes(
+    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+KEY
+for unsigned in false true; do
+  wrong_out="${TMP_DIR}/wrong-${unsigned}.out"
+  wrong_sum="${TMP_DIR}/wrong-${unsigned}.md"
+  rc=0
+  GITHUB_OUTPUT="${wrong_out}" GITHUB_STEP_SUMMARY="${wrong_sum}" \
+    QP_BUNDLE_DIR="${FIXTURES_DIR}/pass_bundle" QP_PUBKEY="${TMP_DIR}/other-public.pem" \
+    QP_ALLOW_UNSIGNED="${unsigned}" "${PYTHON_BIN}" "${REPO_ROOT}/scripts/run_verify.py" || rc=$?
+  test "${rc}" -eq 3
+  assert_single_output "${wrong_out}" verdict TAMPER_OR_INVALID
+  assert_single_output "${wrong_out}" signature_verified false
+  assert_single_output "${wrong_out}" exit_code 3
+  grep -Fq ED25519_KEY_ID_MISMATCH "${wrong_sum}"
+done
 
 echo "=== 4a. Test missing-key PASS bundle fails closed under default release gate (exit 3) ==="
 OUT_UNSIGNED_DEFAULT="${TMP_DIR}/unsigned_default.out"
@@ -268,8 +332,7 @@ echo "Missing-key explicit opt-in downgrade check (INTEGRITY_OK_UNSIGNED): OK"
 
 echo "4c. Exercise default, explicit opt-in and required signature policies on an unsigned fixture."
 UNSIGNED_FIXTURE="${TMP_DIR}/unsigned_no_sig_bundle"
-cp -R "${FIXTURES_DIR}/pass_bundle" "${UNSIGNED_FIXTURE}"
-rm -f "${UNSIGNED_FIXTURE}/MANIFEST.sig.json" "${UNSIGNED_FIXTURE}/MANIFEST.sha256.sig"
+copy_fixture "${FIXTURES_DIR}/pass_bundle" "${UNSIGNED_FIXTURE}" MANIFEST.sig.json MANIFEST.sha256.sig
 
 OUT_NOSIG_DEFAULT="${TMP_DIR}/nosig_default.out"
 SUM_NOSIG_DEFAULT="${TMP_DIR}/nosig_default.md"

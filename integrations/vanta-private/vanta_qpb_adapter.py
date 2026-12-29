@@ -17,7 +17,8 @@ Fail-closed invariants:
   3. Unsigned bundles are rejected by default (`require_signature=True`) and can never emit
      `releaseApproved: true`.
   4. Release reference and environment labels are strictly bound to authenticated evidence
-     or an independently trusted release mapping before setting approval/compliance flags.
+     or an independently trusted release mapping before setting release approval.
+     Framework mappings identify review scope only. Controls remain unassessed.
   5. Live and dry-run endpoints are restricted to allowlisted Vanta HTTPS origins and paths
      with redirects rejected and response bodies excluded from error logs.
 """
@@ -27,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import re
 import tempfile
@@ -60,6 +62,7 @@ SUPPORTED_BUNDLE_VERDICTS = frozenset(
     {"PASS_READY_FOR_RELEASE", "HOLD_REGRESSION_DETECTED"}
 )
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+RESOURCE_ID_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 DIAGNOSTIC_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
@@ -271,6 +274,7 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
     except (
         zipfile.BadZipFile,
         zipfile.LargeZipFile,
+        NotImplementedError,
         UnicodeDecodeError,
         OSError,
     ) as exc:
@@ -357,6 +361,7 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
         zipfile.BadZipFile,
         zipfile.LargeZipFile,
         zlib.error,
+        lzma.LZMAError,
         EOFError,
         RuntimeError,
         UnicodeDecodeError,
@@ -876,9 +881,6 @@ def build_vanta_custom_resource_payload(
         and type(verified.net_delta_cents) is int and verified.net_delta_cents == 0
         and zero_llm_calls
     )
-    pcaob_compliant = release_approved and zero_llm_calls
-    sox_compliant = release_approved and zero_llm_calls
-    soc2_compliant = release_approved and zero_llm_calls
 
     unique_id = _derive_resource_unique_id(
         scenario=verified.scenario,
@@ -916,9 +918,8 @@ def build_vanta_custom_resource_payload(
             "llmCallsInVerdictPath": verified.llm_calls_in_verdict_path,
             "controlFrameworks": list(CONTROL_FRAMEWORKS),
             "mappedControls": list(CONTROL_IDS),
-            "pcaobAs2201Compliant": pcaob_compliant,
-            "sox404ItgcCompliant": sox_compliant,
-            "soc2Cc81Compliant": soc2_compliant,
+            # Release checks do not authenticate a control-by-control assessment.
+            "controlAssessment": "UNASSESSED",
         },
     }
     return {"resources": [resource]}
@@ -930,21 +931,22 @@ HttpTransport = Callable[[urllib.request.Request, float], tuple[int, bytes]]
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Fail-closed redirect handler that prevents credentials/evidence from leaving Vanta."""
 
-    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+    def http_error_302(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any
+    ) -> None:
+        # Reject before urllib parses or resolves an untrusted Location header.
+        try:
+            endpoint = _sanitize_endpoint_for_log(req.full_url)
+            raise VantaTransportError(f"Rejected unexpected HTTP {code} redirect from {endpoint}")
+        finally:
+            fp.close()
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> None:
-        endpoint_label = _sanitize_endpoint_for_log(req.full_url)
-        raise VantaTransportError(
-            f"Rejected unexpected HTTP {code} redirect from {endpoint_label}"
-        )
+        self.http_error_302(req, fp, code, msg, headers)
 
 
 def _sanitize_endpoint_for_log(url: str) -> str:
@@ -1012,7 +1014,9 @@ def resolve_vanta_endpoints(
     clean_api_base = _validate_vanta_url(
         api_base, label="api_base", expected_path=API_BASE_PATH
     )
-    encoded_id = urllib.parse.quote(custom_resource_id.strip(), safe="")
+    if not RESOURCE_ID_RE.fullmatch(custom_resource_id):
+        raise VantaTransportError("Invalid Vanta custom resource identifier.")
+    encoded_id = urllib.parse.quote(custom_resource_id, safe="")
     resource_endpoint = f"{clean_api_base}/resources/custom-resources/{encoded_id}"
     return clean_token_url, clean_api_base, resource_endpoint
 
@@ -1057,10 +1061,13 @@ def _default_urlopen_transport(
     except VantaTransportError:
         raise
     except urllib.error.HTTPError as exc:
-        diag_id = _extract_allowlisted_diagnostic_id(exc.headers)
-        raise VantaTransportError(
-            f"HTTP {exc.code} from {endpoint_label} (request_id={diag_id})"
-        ) from exc
+        try:
+            diag_id = _extract_allowlisted_diagnostic_id(exc.headers)
+            raise VantaTransportError(
+                f"HTTP {exc.code} from {endpoint_label} (request_id={diag_id})"
+            ) from exc
+        finally:
+            exc.close()
     except urllib.error.URLError as exc:
         raise VantaTransportError(
             f"Network error contacting {endpoint_label}"
@@ -1159,12 +1166,19 @@ def push_vanta_custom_resources(
     }
 
 
+def _unique_release_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate key in trusted release map")
+    return result
+
+
 def _load_trusted_release_map(path: Path | None) -> Mapping[str, Mapping[str, Any]] | None:
     if path is None:
         return None
     try:
         raw = path.read_text(encoding="utf-8")
-        doc = json.loads(raw)
+        doc = json.loads(raw, object_pairs_hook=_unique_release_object)
     except (OSError, ValueError) as exc:
         raise BundleVerificationError(
             "RELEASE_MAP_INVALID", f"Unable to load trusted release map: {exc}"
@@ -1200,7 +1214,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-unsigned",
         action="store_true",
-        help="Allow unsigned bundles (never sets releaseApproved=true).",
+        help="Allow unsigned bundles for dry runs only. They cannot be approved.",
     )
     parser.add_argument(
         "--environment",
@@ -1226,13 +1240,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--custom-resource-id",
         default=os.environ.get("VANTA_CUSTOM_RESOURCE_ID", "qp-release-evidence-bundle"),
-        help="Vanta Private Integration Custom Resource ID.",
+        help="Vanta resource ID using ASCII letters, digits, underscores, hyphens and non-leading dots.",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run",
-        action="store_true",
-        default=True,
+        dest="live",
+        action="store_false",
         help="Verify and print payload without network calls (default).",
     )
     mode.add_argument(
@@ -1240,6 +1254,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Authenticate via Vanta Private Integration OAuth and PUT payload.",
     )
+    parser.set_defaults(live=False)
     return parser
 
 
@@ -1248,6 +1263,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.live and args.allow_unsigned:
+            raise BundleVerificationError(
+                "SIGNATURE_REQUIRED", "Live synchronization cannot accept unsigned evidence."
+            )
         release_map = _load_trusted_release_map(
             args.release_map.expanduser() if args.release_map else None
         )
@@ -1255,8 +1274,12 @@ def main(argv: list[str] | None = None) -> int:
             args.bundle.expanduser(),
             pubkey_path=args.pubkey.expanduser() if args.pubkey else None,
             allow_legacy_sig=args.allow_legacy_sig,
-            require_signature=not args.allow_unsigned,
+            require_signature=args.live or not args.allow_unsigned,
         )
+        if args.live and verified.signature_verified is not True:
+            raise BundleVerificationError(
+                "SIGNATURE_REQUIRED", "Live synchronization requires a verified signature."
+            )
         payload = build_vanta_custom_resource_payload(
             verified,
             environment=args.environment,

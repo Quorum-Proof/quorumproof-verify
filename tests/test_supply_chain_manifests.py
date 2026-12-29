@@ -6,6 +6,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -499,14 +500,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
     wf_combined_pub = tmp_path / "wf_combined_pub.yml"
     wf_combined_pub.write_text(
         good_text.replace(
-            "      - name: Authenticate via GitHub Actions OIDC (bypasses org OAuth bug #1468)\n"
-            "        run: |\n"
-            "          set -euo pipefail\n"
-            "          ./mcp-publisher login github-oidc\n\n"
-            "      - name: Publish validated server.json to registry.modelcontextprotocol.io\n"
-            "        run: |\n"
-            "          set -euo pipefail\n"
-            "          ./mcp-publisher publish validated-manifest/server.json",
+            good_text[good_text.index("      - name: Authenticate via GitHub Actions OIDC"):],
             "      - name: Combined login and publish\n"
             "        run: |\n"
             "          set -euo pipefail\n"
@@ -659,10 +653,9 @@ def test_docker_catalog_validator_catches_comments_overlong_commit_and_unpinned_
 
     # 2. 41-char commit rejected (no prefix match bypass)
     bad_commit = tmp_path / "bad_commit.yaml"
-    bad_commit.write_text(
-        good_yaml.replace("commit: b72209bbf934eb25308000aa7ee25ca2d9f0ba11", "commit: b72209bbf934eb25308000aa7ee25ca2d9f0ba11a"),
-        encoding="utf-8",
-    )
+    overlong, count = re.subn(r"(?m)^([ \t]*commit:[ \t]*[0-9a-f]{40})([ \t]*)$", r"\g<1>a\2", good_yaml)
+    assert count == 1
+    bad_commit.write_text(overlong, encoding="utf-8")
     with pytest.raises(mod.ManifestValidationError, match="40-char"):
         mod.validate_docker_server_yaml(bad_commit)
 

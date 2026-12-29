@@ -12,6 +12,9 @@ import argparse
 import json
 import os
 import re
+import stat
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -211,11 +214,49 @@ def _sanitize_single_line(raw: Any) -> str:
     return _LINE_BREAK_RE.sub(" ", str(raw))
 
 
-def _write_text_append(path_str: str | None, content: str) -> None:
-    if not path_str:
+def _write_text_append(stream, data: bytes) -> None:
+    if stream.write(data) != len(data):
+        raise OSError("short append")
+    stream.flush()
+
+
+@contextmanager
+def _publication(path: str | None, content: str):
+    """Hold the original file open until all later publication steps commit."""
+    if not path:
+        yield
         return
-    with Path(path_str).open("a", encoding="utf-8") as handle:
-        handle.write(content)
+    data = content.encode("utf-8")
+    with Path(path).open("a+b", buffering=0) as stream:
+        fd = stream.fileno()
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("GitHub file must be a regular file")
+        # The OS releases these locks when the descriptor closes. Fail on
+        # contention instead of deadlocking on aliased summary/output files.
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = os.fstat(fd).st_size
+        try:
+            _write_text_append(stream, data)
+            yield
+        except BaseException as error:
+            try:
+                # Never discard a different writer's suffix, even when the
+                # writer did not participate in our advisory lock protocol.
+                end = os.fstat(fd).st_size
+                stream.seek(original)
+                if (not original <= end <= original + len(data)
+                        or stream.read(len(data) + 1) != data[:end - original]):
+                    raise OSError("file changed during publication")
+                os.ftruncate(fd, original)
+            except OSError as failure:
+                raise OSError(f"{error}. Rollback failed: {failure}") from failure
+            raise
 
 
 def _build_outputs(
@@ -242,21 +283,15 @@ def _build_outputs(
     }
 
 
-def _write_outputs(outputs: Mapping[str, str]) -> None:
-    out_path = os.environ.get("GITHUB_OUTPUT")
-    if not out_path:
-        return
-    rendered = "".join(
+def _render_outputs(outputs: Mapping[str, str]) -> str:
+    return "".join(
         f"{key}={_sanitize_single_line(value)}\n" for key, value in outputs.items()
     )
-    path = Path(out_path)
-    original = path.stat().st_size if path.exists() else 0
-    try:
-        _write_text_append(out_path, rendered)
-    except (OSError, UnicodeError):
-        if path.is_file():
-            os.truncate(path, original)
-        raise
+
+
+def _write_outputs(outputs: Mapping[str, str]) -> None:
+    with _publication(os.environ.get("GITHUB_OUTPUT"), _render_outputs(outputs)):
+        pass
 
 
 def _format_cents(cents: int) -> str:
@@ -274,12 +309,14 @@ def _format_delta_cents(cents: int) -> str:
 
 
 def _md_cell(raw: Any) -> str:
-    return (
-        _sanitize_single_line(raw)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("`", "'")
-    )
+    """Encode a reversible JSON string body with no raw Markdown delimiters."""
+    return (json.dumps(str(raw), ensure_ascii=True)[1:-1]
+            .replace(chr(96), "\\u0060")
+            .replace("|", "\\u007c")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace(" ", "\\u0020"))
 
 
 def _md_code_span(raw: Any) -> str:
@@ -407,7 +444,8 @@ def _write_step_summary(
         error_message=error_message,
         checks=checks,
     )
-    _write_text_append(summary_path, rendered)
+    with _publication(summary_path, rendered):
+        pass
 
 
 def _build_report(
@@ -435,6 +473,18 @@ def _build_report(
         "error": error_code or None,
         "message": error_message or None,
     }
+
+
+def _print_report(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        if __name__ == "__main__" and sys.stdout is sys.__stdout__:
+            # CPython retries a buffered flush at shutdown and otherwise
+            # replaces the action's failure code with exit status 120.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        raise
 
 
 def _emit_result(
@@ -541,44 +591,42 @@ def _emit_result(
             checks=[],
         )
 
-    # 2. Write step summary BEFORE publishing GITHUB_OUTPUT so summary I/O failures never
-    # leave action_exit_code=0 or a passing verdict recorded in GITHUB_OUTPUT.
-    summary_written = False
-    if summary_path:
-        try:
-            _write_text_append(summary_path, summary_markdown)
-            summary_written = True
-        except (OSError, UnicodeError) as exc:
-            err_msg = f"Failed to write GITHUB_STEP_SUMMARY: {exc}"
-            action_exit_code, outputs, report, report_json = _fail_closed_state(
-                "STEP_SUMMARY_WRITE_FAILED", err_msg
-            )
-
-    # 3. Publish GITHUB_OUTPUT only after summary formatting and writing succeed (or with
-    # the fail-closed failure outputs if summary writing failed).
+    # Keep both file appends provisional through the stdout flush. A failure
+    # rolls them back in reverse order before publishing a failure verdict.
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    code = "STEP_SUMMARY_WRITE_FAILED"
     try:
-        _write_outputs(outputs)
-    except (OSError, UnicodeError) as exc:
-        err_msg = f"Failed to write GITHUB_OUTPUT: {exc}"
-        action_exit_code, failed_outputs, report, report_json = _fail_closed_state(
-            "GITHUB_OUTPUT_WRITE_FAILED", err_msg
+        with _publication(summary_path, summary_markdown):
+            code = "GITHUB_OUTPUT_WRITE_FAILED"
+            with _publication(output_path, _render_outputs(outputs)):
+                code = "STDOUT_WRITE_FAILED"
+                _print_report(report_json)
+    except (OSError, UnicodeError, ValueError) as exc:
+        message = f"Publication failed: {exc}"
+        action_exit_code, failed, report, _ = _fail_closed_state(code, message)
+        failure_summary = _render_step_summary(
+            bundle_dir=bundle_dir, verdict="TAMPER_OR_INVALID", bundle_sha256="",
+            chain_head_sha256="", matched_count=0, drift_count=0, signature_verified=False,
+            action_exit_code=3, verifier_exit_code=3, llm_calls_in_verdict_path=None,
+            error_code=code, error_message=message, checks=[],
         )
-        try:
-            _write_outputs(failed_outputs)
-        except (OSError, UnicodeError):
-            pass
-        if summary_written and summary_path:
+        for target, path, text in (
+            ("GITHUB_STEP_SUMMARY", summary_path, failure_summary),
+            ("GITHUB_OUTPUT", output_path, _render_outputs(failed)),
+        ):
             try:
-                _write_text_append(
-                    summary_path,
-                    "\n### Output Write Failure (Fail-Closed)\n\n"
-                    "- Error Code: `GITHUB_OUTPUT_WRITE_FAILED`\n"
-                    f"- Message: {_md_code_span(err_msg)}\n",
-                )
-            except (OSError, UnicodeError):
-                pass
-
-    print(report_json)
+                with _publication(path, text):
+                    pass
+            except (OSError, UnicodeError, ValueError) as retry:
+                report["message"] += f". Could not publish {target}: {retry}"
+        failure_json = json.dumps(report, sort_keys=True)
+        if code == "STDOUT_WRITE_FAILED":
+            print(failure_json, file=sys.stderr, flush=True)
+        else:
+            try:
+                _print_report(failure_json)
+            except (OSError, UnicodeError, ValueError):
+                print(failure_json, file=sys.stderr, flush=True)
     return action_exit_code, report
 
 
@@ -714,8 +762,13 @@ def run_verification(
     )
 
 
+class _ActionParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _ActionParser(allow_abbrev=False,
         description="Run QuorumProof strict offline bundle verification for GitHub Actions."
     )
     parser.add_argument(
@@ -743,7 +796,15 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("QP_ALLOW_UNSIGNED", ""),
         help="true or false (default: false). Explicitly allow unsigned integrity-only verification when no pubkey is supplied.",
     )
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except ValueError as exc:
+        return _emit_result(
+            bundle_dir=Path("."), verdict="TAMPER_OR_INVALID", bundle_sha256="",
+            chain_head_sha256="", matched_count=0, drift_count=0, signature_verified=False,
+            action_exit_code=3, verifier_exit_code=3, llm_calls_in_verdict_path=None,
+            error_code="INVALID_ARGUMENTS", error_message=str(exc), checks=[],
+        )[0]
 
     if not args.bundle_dir.strip():
         exit_code, _ = _emit_result(

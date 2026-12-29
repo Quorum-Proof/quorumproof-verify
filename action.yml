@@ -26,7 +26,7 @@ inputs:
     required: false
     default: 'true'
   package-source:
-    description: 'Optional Python package spec or local path for quorumproof-verify. Default install runs setup-python and pip in a fresh venv, which can require network access.'
+    description: 'Optional Python package spec or explicit trusted local path (use ./ for a directory) for quorumproof-verify. Default install runs setup-python and pip in a fresh venv, which can require network access.'
     required: false
     default: ''
   python-version:
@@ -84,6 +84,10 @@ runs:
         QP_PACKAGE_SOURCE: ${{ inputs.package-source }}
       run: |
         set -euo pipefail
+        if [[ "${QP_TEST_FORBID_INSTALL:-}" == "1" ]]; then
+          echo "Unexpected install during preinstalled verification" >&2
+          exit 1
+        fi
         PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}[cryptography]}"
         # pip runs from a clean directory. Anchor local inputs before changing
         # directories, preserving drive/UNC paths, URIs and named requirements.
@@ -96,10 +100,6 @@ runs:
             case "$local_name" in
               .|..|*/*|*\\*|*.whl|*.tar.gz|*.zip)
                 PKG_SPEC="$PWD/${PKG_SPEC//\\//}" ;;
-              *)
-                if [[ -d "$local_name" && "$PKG_SPEC" != *[=\<\>\!\~]* ]]; then
-                  PKG_SPEC="$PWD/$PKG_SPEC"
-                fi ;;
             esac ;;
         esac
         TRUSTED_ROOT="${RUNNER_TEMP:-/tmp}"

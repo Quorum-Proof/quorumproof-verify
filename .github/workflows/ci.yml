@@ -68,7 +68,10 @@ jobs:
           fi
       - id: verify-skip-install
         uses: ./
+        env:
+          QP_TEST_FORBID_INSTALL: "1"
         with:
+          package-source: './__skip_install_must_never_be_installed__.whl'
           bundle-dir: tests/fixtures/action/pass_bundle
           pubkey: tests/fixtures/action/demo-pub.pem
           fail-on-hold: 'true'

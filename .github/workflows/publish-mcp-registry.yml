@@ -244,7 +244,7 @@ jobs:
 
   release-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       actions: read
     steps:
@@ -258,14 +258,29 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == true ]]; then exit 0; fi
-          [[ "$GITHUB_REF" == refs/tags/v* && "$TAG_PROTECTED" == true ]]
+          [[ "$GITHUB_REF" == refs/tags/v* && "$TAG_PROTECTED" == true ]] || exit 1
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            [[ "$TAG_CREATED" == true && "$TAG_DELETED" == false ]]
+            [[ "$TAG_CREATED" == true && "$TAG_DELETED" == false ]] || exit 1
           else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == false ]]
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == false ]] || exit 1
           fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" |
-            jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
+          # Matrix jobs have a 15 minute timeout. Allow CI to start after a simultaneous tag push.
+          for attempt in {1..81}; do
+            status="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" |
+              jq -er --arg sha "$GITHUB_SHA" '
+                if (.workflow_runs | type) != "array" then error("invalid CI response")
+                elif .workflow_runs == [] then "waiting"
+                else .workflow_runs[0] |
+                  if .head_sha != $sha or .event != "push" or .head_branch != "main" then error("wrong CI run")
+                  elif .status == "completed" and .conclusion == "success" then "passed"
+                  elif (.status | IN("queued", "requested", "pending", "waiting", "in_progress")) and .conclusion == null then "waiting"
+                  else error("CI did not succeed") end
+                end')"
+            if [[ "$status" == passed ]]; then exit 0; fi
+            [[ "$status" == waiting && "$attempt" -lt 81 ]] || exit 1
+            sleep 15
+          done
+          exit 1
 
   publish:
     needs: [validate, release-check]
@@ -325,7 +340,7 @@ jobs:
           VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
         run: |
           set -euo pipefail
-          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
           printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
           ./mcp-publisher validate validated-manifest/server.json
 
@@ -335,6 +350,26 @@ jobs:
           ./mcp-publisher login github-oidc
 
       - name: Publish validated server.json to registry.modelcontextprotocol.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
         run: |
           set -euo pipefail
+          # Resolve the live reference, peeling annotated tags to the exact release commit.
+          [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}")"
+          jq -e --arg ref "$GITHUB_REF" '.ref == $ref' <<< "$ref" >/dev/null
+          for depth in {1..8}; do
+            kind="$(jq -er '.object.type' <<< "$ref")"
+            sha="$(jq -er '.object.sha' <<< "$ref")"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            if [[ "$kind" == commit ]]; then break; fi
+            [[ "$kind" == tag && "$depth" -lt 8 ]] || exit 1
+            ref="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha")"
+            jq -e --arg sha "$sha" '.sha == $sha' <<< "$ref" >/dev/null
+          done
+          unset GH_TOKEN
+          [[ "$kind" == commit && "$sha" == "$GITHUB_SHA" ]] || exit 1
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
           ./mcp-publisher publish validated-manifest/server.json

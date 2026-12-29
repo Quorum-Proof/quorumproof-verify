@@ -1,7 +1,7 @@
 {
   "schemaName": "QuorumProofReleaseEvidenceBundle",
   "integrationType": "private",
-  "description": "Offline-verified SHA-256 and Ed25519 QuorumProof release evidence bundle mapped to PCAOB AS 2201, SOX 404 ITGC, and SOC 2 CC8.1.",
+  "description": "Offline-verified SHA-256 and Ed25519 QuorumProof release evidence bundle mapped to PCAOB AS 2201, SOX 404 ITGC, and SOC 2 CC8.1. The adapter reports release evidence only. Framework compliance remains unassessed.",
   "customPropertiesSchema": {
     "verdict": { "type": "STRING", "required": true },
     "releaseApproved": { "type": "BOOLEAN", "required": true },
@@ -22,9 +22,10 @@
     "llmCallsInVerdictPath": { "type": "NUMBER", "required": true },
     "controlFrameworks": { "type": "STRING_ARRAY", "required": true },
     "mappedControls": { "type": "STRING_ARRAY", "required": true },
-    "pcaobAs2201Compliant": { "type": "BOOLEAN", "required": true },
-    "sox404ItgcCompliant": { "type": "BOOLEAN", "required": true },
-    "soc2Cc81Compliant": { "type": "BOOLEAN", "required": true }
+    "controlAssessment": { "type": "STRING", "required": true },
+    "pcaobAs2201Compliant": { "type": "BOOLEAN", "required": false },
+    "sox404ItgcCompliant": { "type": "BOOLEAN", "required": false },
+    "soc2Cc81Compliant": { "type": "BOOLEAN", "required": false }
   },
   "recommendedVantaCustomTests": [
     {
@@ -36,7 +37,7 @@
         "releaseRef": "expectedReleaseRef",
         "failWhenBindingMissing": true
       },
-      "passCondition": "pcaobAs2201Compliant == true AND sox404ItgcCompliant == true AND verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
+      "passCondition": "verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND failedRecordIds == [] AND netDeltaCents == 0 AND absDeltaCents == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
     },
     {
       "name": "SOC 2 CC8.1 Production Change Verification Gate",
@@ -47,7 +48,7 @@
         "releaseRef": "expectedReleaseRef",
         "failWhenBindingMissing": true
       },
-      "passCondition": "soc2Cc81Compliant == true AND verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
+      "passCondition": "verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND failedRecordIds == [] AND netDeltaCents == 0 AND absDeltaCents == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
     }
   ]
 }

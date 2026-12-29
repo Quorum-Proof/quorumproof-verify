@@ -28,12 +28,6 @@
       }
     }
   ],
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "https://quorumproof.com/mcp"
-    }
-  ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "mcpName": "io.github.Quorum-Proof/quorumproof-verify",
