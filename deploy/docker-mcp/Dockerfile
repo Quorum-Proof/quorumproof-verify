@@ -18,7 +18,12 @@ ENV PATH="/opt/venv/bin:${PATH}"
 COPY pyproject.toml LICENSE README.md ./
 COPY src ./src
 
-RUN pip install --no-compile '.[cryptography]' \
+COPY deploy/docker-mcp/requirements.lock ./
+RUN echo 'a97ee54c0e7ec460a8e961b5961eb9ec04e61f5d00b223c4ab6922aff6cc3494  requirements.lock' | sha256sum -c - \
+    && python -I -m pip --isolated install --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r requirements.lock \
+    && python -I -m pip --isolated install --no-cache-dir --no-compile --no-index --no-deps --no-build-isolation . \
+    && python -I -m pip --isolated check \
+    && python -I -c 'from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey' \
     && find /opt/venv -name '*.pyc' -delete \
     && find /opt/venv -name '__pycache__' -type d -prune -exec rm -rf {} +
 
