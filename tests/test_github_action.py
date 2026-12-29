@@ -528,6 +528,16 @@ def test_runner_preserves_pubkey_whitespace_and_handles_expanduser_errors(tmp_pa
     assert str(captured_pubkey[0]) == spaced_name
 
     # 2. Home-directory expansion failures for both --bundle-dir and --pubkey report structured exit 3.
+    # Windows can synthesize sibling profile paths without looking the user up.
+    # Exercise the actual error contract without depending on local accounts.
+    expand = Path.expanduser
+
+    def fail_fixture_expansion(path: Path) -> Path:
+        if path.parts and path.parts[0] == "~qp_no_such_user_test_xyz":
+            raise RuntimeError("synthetic home lookup failure")
+        return expand(path)
+
+    monkeypatch.setattr(Path, "expanduser", fail_fixture_expansion)
     for idx, argv in enumerate(
         (
             ["--bundle-dir", "~qp_no_such_user_test_xyz/bundle"],

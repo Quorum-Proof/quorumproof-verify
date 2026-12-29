@@ -17,7 +17,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PINNED_ACTION_RE = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
-BASH_BIN = shutil.which("bash")
+# The install fixtures are POSIX scripts, including the stand-in python.exe.
+# Native Windows uses the real action-self-test job on windows-latest.
+BASH_BIN = shutil.which("bash") if os.name == "posix" else None
 
 
 def _load_validator():
@@ -67,21 +69,17 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         oci_identifier: str | None = "ghcr.io/quorum-proof/quorumproof-verify:0.1.0",
         include_oci: bool = True,
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:
-        if BASH_BIN is None:
-            self.skipTest("bash not available on this platform")
         if sys.version_info < (3, 11):
             self.skipTest("publish-mcp-registry.yml runs on Python 3.12 with stdlib tomllib")
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            # Put a python3 shim first on PATH pointing to current Python (3.11+ with tomllib).
-            shim_dir = work / "_bin"
-            shim_dir.mkdir()
-            _make_executable(
-                shim_dir / "python3",
-                f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
-            )
-
+            # Execute the exact Python body on all platforms. The CI job
+            # also exercises its enclosing shell on the release runner.
+            marker = "<<" + chr(39) + "PY" + chr(39) + "\n"
+            self.assertIn(marker, self.sync_script)
+            script, end, _ = self.sync_script.split(marker, 1)[1].partition("\nPY")
+            self.assertTrue(end)
             pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
             patched_pyproject = re.sub(
                 r'(?m)^version = "[^"]+"$',
@@ -104,12 +102,11 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             server_path = work / "server.json"
             server_path.write_text(orig_server_text, encoding="utf-8")
 
-            env = {
-                "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
-                "GITHUB_REF": git_ref,
-            }
+            env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
+            env["GITHUB_REF"] = git_ref
             proc = subprocess.run(
-                [BASH_BIN, "-c", self.sync_script],
+                [sys.executable, "-I", "-", git_ref],
+                input=script,
                 cwd=str(work),
                 env=env,
                 capture_output=True,
@@ -317,7 +314,7 @@ class TestCompositeActionAndCiWorkflow(unittest.TestCase):
 
     def test_action_install_step_resolves_windows_and_posix_venv_interpreters(self) -> None:
         if BASH_BIN is None:
-            self.skipTest("bash not available on this platform")
+            self.skipTest("POSIX shell fixture requires a POSIX host with Bash")
         _, install_step = _find_step(self.action["runs"]["steps"], step_id="install")
         install_script = install_step["run"]
 
@@ -441,7 +438,7 @@ exit 98
 
     def test_action_verify_step_windows_skip_install_and_no_crlf_pollution(self) -> None:
         if BASH_BIN is None:
-            self.skipTest("bash not available on this platform")
+            self.skipTest("POSIX shell fixture requires a POSIX host with Bash")
         _, verify_step = _find_step(self.action["runs"]["steps"], step_id="verify")
         verify_script = verify_step["run"]
 
