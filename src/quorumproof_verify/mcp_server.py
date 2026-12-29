@@ -421,6 +421,19 @@ def _validate_verified_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return dict(payload)
 
 
+# Exit 1 covers both failed integrity checks and invalid input metadata.
+# Unknown diagnostics stay invalid unless the verifier identifies an integrity failure.
+_INTEGRITY_FAILURES = frozenset({
+    "DIGEST_MISMATCH", "CHAIN_BREAK", "CHAIN_HEAD_MISMATCH", "CHECK_HASH_MISMATCH",
+    "CANONICAL_VERDICT_DIGEST_MISMATCH", "CANONICAL_VERDICT_PARITY_MISMATCH",
+    "ED25519_KEY_ID_MISMATCH", "ED25519_SIGNATURE_INVALID",
+    "SLH_DSA_KEY_ID_MISMATCH", "SLH_DSA_SIGNATURE_INVALID",
+    "ENVELOPE_MANIFEST_SHA256_MISMATCH", "MANIFEST_EXTRA_FILES",
+    "CHECK_DELTA_MISMATCH", "CHECK_PASSED_PARITY_MISMATCH",
+    "SUMMARY_COUNT_MISMATCH", "VERDICT_MISMATCH",
+})
+
+
 def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
     from .cli import verify_bundle_snapshot
 
@@ -457,7 +470,7 @@ def _tool_verify_evidence_bundle(args: Mapping[str, Any]) -> dict[str, Any]:
             "command": "bundle",
             "verified": False,
             "exit_code": exc.exit_code,
-            "status": "tamper" if exc.exit_code == 1 else "invalid",
+            "status": "tamper" if exc.exit_code == 1 and exc.code in _INTEGRITY_FAILURES else "invalid",
             "error": exc.code,
             "message": str(exc),
             "bundle_dir": str(bundle_path),

@@ -187,7 +187,7 @@ codex mcp add quorumproof-local -- quorumproof-verify mcp
 claude mcp add quorumproof-local -- quorumproof-verify mcp
 ```
 
-Or connect the free, no-signup read-only public Streamable HTTP endpoint (`com.quorumproof/quorumproof-mcp`):
+Only the local stdio server verifies files on your machine. Keep file paths and evidence local. For public information, use the separate read-only Streamable HTTP endpoint (`com.quorumproof/quorumproof-mcp`):
 
 ```bash
 # Codex CLI (public Streamable HTTP)

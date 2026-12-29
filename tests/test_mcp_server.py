@@ -639,7 +639,7 @@ def test_validate_verified_payload_verdict_parity_and_contradictions(monkeypatch
         dict(base, verdict="HOLD_REGRESSION_DETECTED", bundle_verdict="HOLD_REGRESSION_DETECTED", signature_verified=True, matched_count=2, drift_count=0, total_checks=2),
         # Mismatched total_checks
         dict(base, total_checks=99),
-        dict(base, total_checks=True),
+        dict(base, total_checks=True, matched_count=1),
     ]
     for case in invalid_cases:
         with pytest.raises(CliError) as exc_info:
@@ -913,3 +913,40 @@ def test_verified_bundle_snapshot_evidence_blocks_nested_mutation() -> None:
 
     with pytest.raises(AttributeError):
         snapshot.evidence = {}  # type: ignore[misc]
+
+
+def test_invalid_call_count_with_matching_digests_is_invalid(tmp_path):
+    import hashlib
+    from quorumproof_verify.mcp_server import _tool_verify_evidence_bundle
+
+    folder = Path(__file__).parent / "fixtures/action/pass_bundle"
+    evidence = json.loads((folder / "evidence_bundle.json").read_bytes())
+    evidence["llm_calls_in_verdict_path"] = False
+    data = {
+        "evidence_bundle.json": json.dumps(evidence).encode(),
+        "RELEASE-SIGNOFF.md": (folder / "RELEASE-SIGNOFF.md").read_bytes(),
+    }
+    for name, payload in data.items():
+        (tmp_path / name).write_bytes(payload)
+    (tmp_path / "MANIFEST.sha256").write_text(
+        "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in data.items()),
+        encoding="utf-8",
+    )
+    result = _tool_verify_evidence_bundle({"bundle_dir": str(tmp_path)})
+    assert result["verified"] is False
+    assert result["error"] == "NONZERO_LLM_CALLS_IN_VERDICT_PATH"
+    assert result["status"] == "invalid"
+
+
+def test_invalid_llm_count_error_is_not_an_integrity_failure(monkeypatch):
+    from quorumproof_verify import cli
+    from quorumproof_verify.mcp_server import _tool_verify_evidence_bundle
+
+    def malformed(*args, **kwargs):
+        raise cli.CliError("INVALID_LLM_COUNT", "Invalid call count", 1)
+
+    monkeypatch.setattr(cli, "verify_bundle_snapshot", malformed)
+    result = _tool_verify_evidence_bundle({"bundle_dir": "synthetic"})
+    assert result["status"] == "invalid"
+    assert result["verified"] is False
+    assert result["error"] == "INVALID_LLM_COUNT"

@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Hardened, multi-stage, non-root, read-only container for quorumproof-verify MCP stdio server.
 # Requires zero outbound network access at runtime (--network=none --read-only).
 # Build from repo root: docker build -f deploy/docker-mcp/Dockerfile -t quorumproof-verify-mcp .
