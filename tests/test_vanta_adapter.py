@@ -1278,21 +1278,17 @@ class TestVantaQpbAdapter(unittest.TestCase):
             self.assertEqual(ctx_dir.exception.code, "ARCHIVE_UNSAFE")
 
             # 3. Oversized file is rejected via os.fstat before ZipFile is constructed.
-            with open(valid_qpb, "rb") as probe:
-                real_mode = os.fstat(probe.fileno()).st_mode
-            fake_stat = os.stat_result(
-                (real_mode, 0, 0, 1, 0, 0, adapter.MAX_QPB_ARCHIVE_BYTES + 1, 0, 0, 0)
-            )
-            with (
-                mock.patch.object(os, "fstat", return_value=fake_stat),
-                mock.patch.object(
-                    zipfile,
-                    "ZipFile",
-                    side_effect=AssertionError("ZipFile must not run for oversized archive"),
-                ),
+            # Use the real descriptor metadata, including Windows file attributes.
+            oversized = tmp_path / "oversized.qpb"
+            with oversized.open("wb") as probe:
+                probe.truncate(adapter.MAX_QPB_ARCHIVE_BYTES + 1)
+            with mock.patch.object(
+                zipfile,
+                "ZipFile",
+                side_effect=AssertionError("ZipFile must not run for oversized archive"),
             ):
                 with self.assertRaises(adapter.BundleVerificationError) as ctx_big:
-                    adapter._safe_extract_qpb_archive(valid_qpb, tmp_path / "out_big")
+                    adapter._safe_extract_qpb_archive(oversized, tmp_path / "out_big")
             self.assertEqual(ctx_big.exception.code, "ARCHIVE_TOO_LARGE")
 
             # 4. Concurrent pathname replacement right after no-follow open does not redirect ZipFile.
@@ -1311,7 +1307,15 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 fd = real_open_path(path, directory=directory)
                 if path == swapped_qpb and not directory:
                     opened_fds.append(fd)
-                    os.replace(evil_qpb, swapped_qpb)
+                    try:
+                        # Windows permits renaming this open handle but denies
+                        # replacing an existing file while it is still open.
+                        if os.name == "nt":
+                            swapped_qpb.rename(tmp_path / "opened.qpb")
+                        os.replace(evil_qpb, swapped_qpb)
+                    except BaseException:
+                        os.close(fd)
+                        raise
                 return fd
 
             def _record_zip(file_arg: Any, *args: Any, **kwargs: Any) -> zipfile.ZipFile:
@@ -1327,6 +1331,8 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 extracted = adapter._safe_extract_qpb_archive(swapped_qpb, dest_race)
 
             self.assertEqual(len(opened_fds), 1)
+            with real_zipfile(swapped_qpb) as replacement:
+                self.assertEqual(replacement.namelist(), ["../escape.txt"])
             self.assertEqual(len(zip_targets), 1)
             self.assertNotIsInstance(zip_targets[0], (str, os.PathLike))
             self.assertTrue(hasattr(zip_targets[0], "read"))

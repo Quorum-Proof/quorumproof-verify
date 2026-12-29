@@ -1077,8 +1077,10 @@ def test_publication_serializes_writers(tmp_path):
             cmd, capture_output=True, text=True, check=False, timeout=20, env=env
         )
         assert contended.returncode != 0
-        assert Path(path).read_bytes() == b"first\n"
+        # Windows forbids a second handle from reading the locked first byte.
+        assert Path(path).stat().st_size == len(b"first\n")
 
+    assert Path(path).read_bytes() == b"first\n"
     # After the original writer releases its lock, another process succeeds.
     after_release = subprocess.run(
         cmd, capture_output=True, text=True, check=False, timeout=20, env=env
