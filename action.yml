@@ -88,7 +88,12 @@ runs:
           echo "Unexpected install during preinstalled verification" >&2
           exit 1
         fi
-        PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}[cryptography]}"
+        PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}}"
+        case "$PKG_SPEC" in
+          -*)
+            echo "package-source must not start with '-': ${PKG_SPEC}" >&2
+            exit 1 ;;
+        esac
         # pip runs from a clean directory. Anchor local inputs before changing
         # directories, preserving drive/UNC paths, URIs and named requirements.
         case "$PKG_SPEC" in
@@ -129,7 +134,35 @@ runs:
             exit 1
           fi
         fi
-        "${VENV_PYTHON}" -I -m pip install --disable-pip-version-check --no-input --quiet "${PKG_SPEC}"
+        if [[ "${IS_WINDOWS}" == "true" || "${VENV_PYTHON}" == *.exe ]]; then
+          NULL_DEVICE="nul"
+        else
+          NULL_DEVICE="/dev/null"
+        fi
+        unset VIRTUAL_ENV
+        for pip_var in "${!PIP_@}"; do
+          unset "${pip_var}"
+        done
+        PIP_CONFIG_FILE="${NULL_DEVICE}" "${VENV_PYTHON}" -I -m pip install \
+          --isolated --disable-pip-version-check --no-input --quiet \
+          "${PKG_SPEC}" "cryptography>=41"
+        "${VENV_PYTHON}" -I -c '
+        import pathlib, sys
+        import cryptography
+        import cryptography.hazmat.primitives.asymmetric.ed25519
+        import quorumproof_verify
+        import quorumproof_verify.cli
+        venv_root = pathlib.Path(sys.argv[1]).resolve()
+        if pathlib.Path(sys.prefix).resolve() != venv_root or sys.prefix == sys.base_prefix:
+            raise SystemExit(f"Unexpected virtual environment prefix: {sys.prefix!r} (expected {venv_root})")
+        for mod in (quorumproof_verify, quorumproof_verify.cli, cryptography, cryptography.hazmat.primitives.asymmetric.ed25519):
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file:
+                raise SystemExit(f"Installed module {mod.__name__} is missing __file__")
+            resolved = pathlib.Path(mod_file).resolve()
+            if not resolved.is_relative_to(venv_root):
+                raise SystemExit(f"Installed module {mod.__name__} resolved outside venv: {resolved}")
+        ' "${VENV_DIR}"
         printf 'python_bin=%s\n' "${VENV_PYTHON}" >> "${GITHUB_OUTPUT}"
 
     - name: Run strict offline verification
@@ -155,15 +188,26 @@ runs:
         else
           PYTHON_BIN="python3"
         fi
-        BUNDLE_ARG="${QP_BUNDLE_DIR}"
-        if [[ -n "${QP_BUNDLE_DIR//[[:space:]]}" ]]; then
-          BUNDLE_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; p = sys.argv[1]; sys.stdout.write(p if p.startswith("~") else os.path.abspath(p))' "${QP_BUNDLE_DIR}")"
-          BUNDLE_ARG="${BUNDLE_ARG%$'\r'}"
-        fi
-        PUBKEY_ARG="${QP_PUBKEY}"
-        if [[ -n "${QP_PUBKEY//[[:space:]]}" ]]; then
-          PUBKEY_ARG="$("${PYTHON_BIN}" -I -c 'import os, sys; p = sys.argv[1]; sys.stdout.write(p if p.startswith("~") else os.path.abspath(p))' "${QP_PUBKEY}")"
-          PUBKEY_ARG="${PUBKEY_ARG%$'\r'}"
+        BUNDLE_ARG="${QP_BUNDLE_DIR:-}"
+        PUBKEY_ARG="${QP_PUBKEY:-}"
+        if [[ -n "${BUNDLE_ARG//[[:space:]]}" || -n "${PUBKEY_ARG//[[:space:]]}" ]]; then
+          PATH_BUF="$(mktemp "${RUNNER_TEMP:-/tmp}/qp-paths.XXXXXX")"
+          trap 'rm -f "${PATH_BUF}"' EXIT
+          "${PYTHON_BIN}" -I -c '
+        import os, sys
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(sys.argv[1], flags), "wb") as fh:
+            for name in ("QP_BUNDLE_DIR", "QP_PUBKEY"):
+                val = os.environ.get(name, "")
+                out = val if (not val.strip() or val.startswith("~")) else os.path.abspath(val)
+                fh.write(os.fsencode(out) + b"\0")
+        ' "${PATH_BUF}"
+          {
+            IFS= read -r -d '' BUNDLE_ARG
+            IFS= read -r -d '' PUBKEY_ARG
+          } < "${PATH_BUF}"
+          rm -f "${PATH_BUF}"
+          trap - EXIT
         fi
         cd "${RUNNER_TEMP:-/tmp}"
         QP_BUNDLE_DIR="${BUNDLE_ARG}" QP_PUBKEY="${PUBKEY_ARG}" \

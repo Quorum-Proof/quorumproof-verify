@@ -119,3 +119,144 @@ def test_reviewed_dockerfile_works_on_crlf_checkout(tmp_path):
     dockerfile.write_bytes(sample().replace("\n", "\r\n").encode())
     validator.validate_docker_server_yaml(yaml)
     validator.validate_dockerfile_hardening(dockerfile)
+
+
+def _runtime_without_bytecode():
+    head, tail = sample().split("AS runtime", 1)
+    updated, count = re.subn(r"[ \t]+PYTHONDONTWRITEBYTECODE=1[ \t]*\\\n", "", tail, count=1)
+    assert count == 1
+    return head + "AS runtime" + updated
+
+
+@pytest.mark.parametrize("snippet", [
+    'ARG PREFIX=""\nARG PREFIX1=0\nENV PYTHONDONTWRITEBYTECODE="$PREFIX"1',
+    'ARG PREFIX=\nARG PREFIX1=0\nENV PYTHONDONTWRITEBYTECODE="$PREFIX"1',
+    'ARG PREFIX=""\nARG PREFIX1=0\nENV PYTHONDONTWRITEBYTECODE=$PREFIX"1"',
+    "ARG PREFIX=\"\"\nARG PREFIX1=0\nENV PYTHONDONTWRITEBYTECODE=$PREFIX'1'",
+    'ARG PREFIX=""\nARG PREFIX1=0\nARG VAL="$PREFIX"1\nENV PYTHONDONTWRITEBYTECODE=$VAL',
+    "ARG VAL=1\nENV NOTE='don'\\''t' PYTHONDONTWRITEBYTECODE=\"$VAL\"",
+])
+def test_quote_boundaries_preserved_for_valid_expansions(tmp_path, snippet):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(_runtime_without_bytecode() + "\n" + snippet + "\n", encoding="utf-8")
+    validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("snippet", [
+    'ARG PREFIX=0\nARG PREFIX1=1\nENV PYTHONDONTWRITEBYTECODE="$PREFIX"1',
+    'ARG VAL=1\nARG VAL0=1\nENV PYTHONDONTWRITEBYTECODE="$VAL"0',
+    'ARG PREFIX=0\nARG PREFIX1=1\nARG VAL="$PREFIX"1\nENV PYTHONDONTWRITEBYTECODE=$VAL',
+    r'ARG BYTECODE=1' + "\n" + r'ENV PYTHONDONTWRITEBYTECODE="\$BYTECODE"',
+    r'ARG BYTECODE=1' + "\n" + r'ENV PYTHONDONTWRITEBYTECODE="\\$BYTECODE"',
+])
+def test_quote_boundaries_reject_misbound_or_escaped_values(tmp_path, snippet):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(sample() + "\n" + snippet + "\n", encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="PYTHONDONTWRITEBYTECODE"):
+        validator.validate_dockerfile_hardening(dockerfile)
+
+
+def test_from_preserves_quote_boundaries_during_expansion(tmp_path):
+    base = "ARG P=\"\"\nARG Ppython=unpinned\n" + sample().replace(
+        "FROM ${PYTHON_BASE} AS runtime",
+        'FROM "$P""$PYTHON_BASE" AS runtime',
+    )
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(base, encoding="utf-8")
+    validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("snippet", [
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV $KEY=0",
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV ${KEY}=0",
+    'ARG KEY=PYTHONDONTWRITEBYTECODE\nENV "$KEY"=0',
+    'ARG PREFIX=PYTHONDONTWRITE\nARG PREFIXBYTECODE=OTHER\nENV "$PREFIX"BYTECODE=0',
+    "ARG PREFIX=PYTHONDONTWRITE\nENV \"$PREFIX\"'BYTECODE'=0",
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV $KEY 0",
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV KEY=OTHER $KEY=0",
+    "ARG KEY=OTHER\nENV KEY=PYTHONDONTWRITEBYTECODE\nENV $KEY=0",
+])
+def test_env_key_expansion_catches_variable_derived_overrides(tmp_path, snippet):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(sample() + "\n" + snippet + "\n", encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="PYTHONDONTWRITEBYTECODE"):
+        validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("snippet", [
+    "ARG KEY=OTHER\nENV KEY=PYTHONDONTWRITEBYTECODE $KEY=0",
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV KEY=OTHER\nENV $KEY=0",
+])
+def test_env_key_expansion_uses_original_instruction_scope(tmp_path, snippet):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(sample() + "\n" + snippet + "\n", encoding="utf-8")
+    validator.validate_dockerfile_hardening(dockerfile)
+
+
+def test_env_key_expansion_accepts_subsequent_valid_assignment(tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        _runtime_without_bytecode() + "\nENV KEY=PYTHONDONTWRITEBYTECODE\nENV $KEY=1\n",
+        encoding="utf-8",
+    )
+    validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("snippet", [
+    "ENV $UNSET=0",
+    "ENV ${UNSET}PYTHONDONTWRITEBYTECODE=0",
+    "ARG UNSET\nENV $UNSET=0",
+    "ARG KEY=PYTHONDONTWRITEBYTECODE\nENV KEY=$UNSET\nENV $KEY=0",
+    "ENV KEY=PYTHONDONTWRITEBYTECODE $KEY=0",
+    "ENV $UNSET 0",
+    'ARG KEY=PYTHONDONTWRITEBYTECODE\nENV "$KEY" 0',
+    "ENV ${UNSET:-PYTHONDONTWRITEBYTECODE}=0",
+    "ENV $1PYTHONDONTWRITEBYTECODE=0",
+    "ARG BYTECODE=1\nENV PYTHONDONTWRITEBYTECODE=${BYTECODE:-1}",
+])
+def test_env_rejects_unresolved_or_unsupported_keys(tmp_path, snippet):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(sample() + "\n" + snippet + "\n", encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError):
+        validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "ENTRYPOINT # comment only",
+    "ENTRYPOINT #comment",
+    "ENTRYPOINT # /opt/venv/bin/python -m quorumproof_verify.cli mcp",
+    "ENTRYPOINT #",
+    "ENTRYPOINT # unclosed 'quote",
+    'ENTRYPOINT "" # comment',
+    "ENTRYPOINT ; # comment",
+])
+def test_comment_only_shell_entrypoints_are_rejected(tmp_path, entrypoint):
+    dockerfile = tmp_path / "Dockerfile"
+    replaced = sample().replace(
+        'ENTRYPOINT ["/opt/venv/bin/python", "-m", "quorumproof_verify.cli", "mcp"]',
+        entrypoint,
+    )
+    dockerfile.write_text(replaced, encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="ENTRYPOINT"):
+        validator.validate_dockerfile_hardening(dockerfile)
+
+    # A trailing comment-only ENTRYPOINT also resets an earlier valid ENTRYPOINT.
+    dockerfile.write_text(sample() + "\n" + entrypoint + "\n", encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="ENTRYPOINT"):
+        validator.validate_dockerfile_hardening(dockerfile)
+
+
+@pytest.mark.parametrize("entrypoint", [
+    "ENTRYPOINT /opt/venv/bin/python -m quorumproof_verify.cli mcp # trailing comment",
+    "ENTRYPOINT /opt/venv/bin/python -m quorumproof_verify.cli mcp # comment with 'unclosed",
+    'ENTRYPOINT /opt/venv/bin/python -c "print(\'#ok\')"',
+    "ENTRYPOINT /opt/venv/bin/python arg#1",
+])
+def test_valid_shell_entrypoints_with_hash_or_trailing_comment_pass(tmp_path, entrypoint):
+    dockerfile = tmp_path / "Dockerfile"
+    replaced = sample().replace(
+        'ENTRYPOINT ["/opt/venv/bin/python", "-m", "quorumproof_verify.cli", "mcp"]',
+        entrypoint,
+    )
+    dockerfile.write_text(replaced, encoding="utf-8")
+    validator.validate_dockerfile_hardening(dockerfile)

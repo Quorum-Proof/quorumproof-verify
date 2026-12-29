@@ -141,3 +141,240 @@ def test_hosted_endpoints_do_not_belong_on_offline_manifest(tmp_path):
     path.write_text(json.dumps(offline), encoding="utf-8")
     with pytest.raises(ERROR, match="offline verifier"):
         mod.validate_official_server_json(path)
+
+
+@pytest.mark.parametrize("yaml_text", [
+    'items: [\n  "first line\n  # second line"\n]\n',
+    'items: ["first line\n  # second line"]\n',
+    "items: [\n  'first line\n  # second line'\n]\n",
+    "items: ['it''s\n  # second line']\n",
+    'items: [\n  "escaped\\"\n  # second line"\n]\n',
+    'items: [\n  "line-cont\\\n  # second line"\n]\n',
+    'items: [\n  "first line\n  second line"\n]\n',
+    'step: {\n  run: "echo ok\n  # hidden"\n}\n',
+])
+def test_multiline_quoted_flow_scalars_are_rejected(yaml_text):
+    with pytest.raises(ERROR, match="multiline or unterminated quoted"):
+        mod.parse_yaml_safe(yaml_text)
+
+
+def test_multiline_flow_preserves_quoted_hashes_and_scales_linearly():
+    doc = mod.parse_yaml_safe(
+        'items: [\n'
+        '  "first # literal", # trailing comment\n'
+        "  'second # literal', # trailing comment\n"
+        "  Sam's build, # apostrophe in plain scalar\n"
+        "  {run: 'echo #1'},\n"
+        '] # closing comment\n'
+    )
+    assert doc == {
+        "items": [
+            "first # literal",
+            "second # literal",
+            "Sam's build",
+            {"run": "echo #1"},
+        ]
+    }
+
+    count = 3000
+    lines = ["items: ["] + [f'  "entry-{i}", # line {i}' for i in range(count)] + ["]"]
+    parsed = mod.parse_yaml_safe("\n".join(lines) + "\n")
+    assert parsed == {"items": [f"entry-{i}" for i in range(count)]}
+
+
+@pytest.mark.parametrize("bad_flow", [
+    "[run: echo ok]",
+    "[first, run: echo ok]",
+    '["run": "echo ok"]',
+    '["run":"echo ok"]',
+    "['run':'echo ok']",
+    "[key:]",
+    "[: value]",
+    "[? key]",
+    "[[run: echo ok]]",
+    "[{a: 1}: 2]",
+    "[[1]: 2]",
+    "[Sam's: plan]",
+    "{steps: [run: echo ok]}",
+])
+def test_implicit_mapping_entries_in_flow_sequences_are_rejected(bad_flow):
+    with pytest.raises(ERROR, match="implicit mapping entry"):
+        mod.parse_yaml_safe(f"entry: {bad_flow}\n")
+
+
+def test_flow_sequences_still_accept_explicit_mappings_and_non_mapping_colons():
+    doc = mod.parse_yaml_safe(
+        'items: [{run: "echo ok"}, "run: echo ok", \'a: b\', '
+        "https://example.com, ghcr.io/org/img:1.0.0, a:1]\n"
+    )
+    assert doc == {
+        "items": [
+            {"run": "echo ok"},
+            "run: echo ok",
+            "a: b",
+            "https://example.com",
+            "ghcr.io/org/img:1.0.0",
+            "a:1",
+        ]
+    }
+
+
+@pytest.mark.parametrize("yaml_text, expected", [
+    ("a: |\n  x\n    \n  y\n", {"a": "x\n  \ny\n"}),
+    ("a: |\n  x\n  \t\n  y\n", {"a": "x\n\t\ny\n"}),
+    ("a: |\n  x\n    \n", {"a": "x\n  \n"}),
+    ("a: |-\n  x\n    \n", {"a": "x\n  "}),
+    ("a: |+\n  x\n    \n\n", {"a": "x\n  \n\n"}),
+    ("a: |\n  x\n  \n", {"a": "x\n"}),
+    ("a: |+\n  x\n  \n", {"a": "x\n\n"}),
+    ("a: |\n    x\n  \n    y\n", {"a": "x\n\ny\n"}),
+    ("a: |2\n    \n  x\n", {"a": "  \nx\n"}),
+    ("a: |\n  \t\n  x\n", {"a": "\t\nx\n"}),
+    ("a: |\n  \n    x\n", {"a": "\nx\n"}),
+    ("steps:\n  - run: |\n      echo a\n        \n      echo b\n    if: true\n",
+     {"steps": [{"run": "echo a\n  \necho b\n", "if": True}]}),
+])
+def test_literal_block_scalars_preserve_whitespace_beyond_block_indent(yaml_text, expected):
+    assert mod.parse_yaml_safe(yaml_text) == expected
+
+
+@pytest.mark.parametrize("bad_yaml", [
+    "a: |\n    \n  x\n",
+    "a: |\n    x\n  \t\n    y\n",
+])
+def test_literal_block_scalars_reject_overindented_leading_empty_and_dedented_tabs(bad_yaml):
+    with pytest.raises(ERROR):
+        mod.parse_yaml_safe(bad_yaml)
+
+
+def test_offline_manifest_always_requires_valid_packages(tmp_path):
+    path = tmp_path / "server.json"
+    offline = json.loads((ROOT / "server.json").read_bytes())
+    path.write_text(json.dumps(offline), encoding="utf-8")
+    mod.validate_official_server_json(path, expect_packages=False)
+
+    offline_no_pkgs = json.loads((ROOT / "server.json").read_bytes())
+    offline_no_pkgs.pop("packages")
+    path.write_text(json.dumps(offline_no_pkgs), encoding="utf-8")
+    with pytest.raises(ERROR, match="expected pypi \\+ oci packages"):
+        mod.validate_official_server_json(path, expect_packages=False)
+
+    offline_one_pkg = json.loads((ROOT / "server.json").read_bytes())
+    offline_one_pkg["packages"] = [offline_one_pkg["packages"][0]]
+    path.write_text(json.dumps(offline_one_pkg), encoding="utf-8")
+    with pytest.raises(ERROR, match="expected pypi \\+ oci packages"):
+        mod.validate_official_server_json(path, expect_packages=False)
+
+
+def test_optional_packages_are_validated_when_expect_packages_is_false(tmp_path):
+    path = tmp_path / "server.json"
+
+    hosted_no_pkgs = _remote_doc()
+    hosted_no_pkgs.pop("packages")
+    path.write_text(json.dumps(hosted_no_pkgs), encoding="utf-8")
+    mod.validate_official_server_json(path, expect_packages=False)
+
+    hosted_one_valid = _remote_doc()
+    hosted_one_valid["packages"] = [hosted_one_valid["packages"][0]]
+    path.write_text(json.dumps(hosted_one_valid), encoding="utf-8")
+    mod.validate_official_server_json(path, expect_packages=False)
+
+    bad_packages_cases = [
+        None,
+        "not-a-list",
+        [],
+        [{"registryType": "npm", "identifier": "pkg", "transport": {"type": "stdio"}}],
+        [{"registryType": "pypi", "identifier": "bad name", "version": "0.1.0", "transport": {"type": "stdio"}}],
+        [{"registryType": "pypi", "identifier": "valid-pkg", "version": "9.9.9", "transport": {"type": "stdio"}}],
+        [{"registryType": "oci", "identifier": "ghcr.io/org/img:latest", "transport": {"type": "stdio"}}],
+        [{"registryType": "pypi", "identifier": "valid-pkg", "version": "0.1.0", "transport": {"type": "invalid"}}],
+    ]
+    for bad_pkgs in bad_packages_cases:
+        doc = _remote_doc()
+        doc["packages"] = bad_pkgs
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(ERROR):
+            mod.validate_official_server_json(path, expect_packages=False)
+
+
+@pytest.mark.parametrize("repo_url", [
+    "https://github.com",
+    "https://github.com/",
+    "https://github.com/Quorum-Proof",
+    "https://github.com/Quorum-Proof/",
+    "https://github.com//quorumproof-verify",
+    "https://github.com/Quorum-Proof//quorumproof-verify",
+    "https://github.com/Quorum-Proof/quorumproof-verify//",
+    "https://github.com/Quorum-Proof/quorumproof-verify/tree/main",
+    "https://github.com/Quorum-Proof/quorumproof-verify?tab=readme",
+    "https://github.com/Quorum-Proof/quorumproof-verify#readme",
+    "https://github.com/Quorum-Proof/.",
+    "https://github.com/Quorum-Proof/..",
+    "https://github.com/Quorum-Proof/.git",
+    "https://github.com/-bad-owner/repo",
+    "https://github.com/bad-owner-/repo",
+    "https://github.com/bad--owner/repo",
+    "https://github.com/bad.owner/repo",
+    "https://github.com/Quorum-Proof/bad repo",
+    "https://user@github.com/Quorum-Proof/quorumproof-verify",
+    "https://github.com:443/Quorum-Proof/quorumproof-verify",
+    "https://github.com.evil.example/Quorum-Proof/quorumproof-verify",
+    "http://github.com/Quorum-Proof/quorumproof-verify",
+])
+def test_repository_url_requires_valid_github_owner_and_repo(tmp_path, repo_url):
+    doc = _remote_doc()
+    doc["repository"]["url"] = repo_url
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ERROR, match="repository\\.url"):
+        mod.validate_official_server_json(path)
+
+
+@pytest.mark.parametrize("repo_url", [
+    "https://github.com/Quorum-Proof/quorumproof-verify",
+    "https://github.com/Quorum-Proof/quorumproof-verify/",
+    "https://github.com/a/my.repo_1-2",
+])
+def test_repository_url_accepts_valid_github_owner_and_repo(tmp_path, repo_url):
+    doc = _remote_doc()
+    doc["repository"]["url"] = repo_url
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    mod.validate_official_server_json(path)
+
+
+@pytest.mark.parametrize("identifier", [
+    "",
+    "   ",
+    "quorumproof verify",
+    " quorumproof-verify",
+    "quorumproof-verify ",
+    "quorumproof-verify\n",
+    "-quorumproof",
+    "quorumproof-",
+    ".quorumproof",
+    "quorumproof.",
+    "_quorumproof",
+    "quorumproof_",
+    "quorumproof/verify",
+    "quorumproof==0.1.0",
+    "quorumproof[cryptography]",
+    "quorumproof@1.0",
+    "quorumpr\u00f6\u00f6f",
+])
+def test_pypi_package_identifier_must_match_distribution_name_syntax(tmp_path, identifier):
+    doc = _remote_doc()
+    doc["packages"][0]["identifier"] = identifier
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ERROR, match="package identifier"):
+        mod.validate_official_server_json(path)
+
+
+@pytest.mark.parametrize("identifier", ["quorumproof-verify", "a", "Foo_Bar.Baz-1"])
+def test_pypi_package_identifier_accepts_valid_distribution_names(tmp_path, identifier):
+    doc = _remote_doc()
+    doc["packages"][0]["identifier"] = identifier
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    mod.validate_official_server_json(path)

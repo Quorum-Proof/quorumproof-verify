@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +212,7 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
                 (work / f"endpoint{i}").write_text(f"repos/owner/repo/{endpoint}")
                 (work / f"response{i}").write_text(json.dumps(response))
             (work / "calls").write_text("0")
+            (work / "events").write_text("", encoding="utf-8")
             _make_executable(work / "mcp-publisher", """#!/bin/bash
 [[ "$#" == 2 && "$1" == publish && "$2" == validated-manifest/server.json ]] || exit 91
 printf done > published
@@ -222,9 +224,13 @@ gh() {
   n="$(<calls)"
   [[ "$#" == 2 && "$1" == api && -f "endpoint$n" && "$2" == "$(<"endpoint$n")" ]] || return 92
   printf '%s' "$((n+1))" > calls
+  printf 'api\\n' >> events
   printf '%s' "$(<"response$n")"
 }
-sleep() { [[ "$#" == 1 && "$1" == 15 ]]; }
+sleep() {
+  [[ "$#" == 1 ]] || return 93
+  printf 'sleep:%s\\n' "$1" >> events
+}
 """
             result = subprocess.run(
                 [BASH_BIN, "-c", harness + script], cwd=work, capture_output=True,
@@ -233,11 +239,12 @@ sleep() { [[ "$#" == 1 && "$1" == 15 ]]; }
                     "PATH": str(tools), "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "1" * 40,
                     "GITHUB_REF": version, "GITHUB_EVENT_NAME": "push", "TAG_CREATED": "true",
                     "TAG_DELETED": "false", "TAG_PROTECTED": "true", "DRY_RUN": "false",
-                    "VALIDATED_DIGEST": digest or hashlib.sha256(data).hexdigest(),
+                    "VALIDATED_DIGEST": hashlib.sha256(data).hexdigest() if digest is None else digest,
                 },
             )
             self.assertEqual((work / "published").exists(), publish, result.stderr)
-            return result.returncode, int((work / "calls").read_text())
+            events = (work / "events").read_text(encoding="utf-8").splitlines()
+            return result.returncode, int((work / "calls").read_text()), events
 
     def test_ci_gate_waits_for_exact_success_and_rejects_terminal_failures(self):
         guard = self.workflow["jobs"]["release-check"]
@@ -253,16 +260,29 @@ sleep() { [[ "$#" == 1 && "$1" == 15 ]]; }
 
         good = answer("completed", "success")
         empty = (endpoint, {"workflow_runs": []})
-        self.assertEqual(self._exercise_gate(script, [empty, answer("queued"), answer("in_progress"), good]), (0, 4))
+        expected_poll_events = ["api", "sleep:15", "api", "sleep:15", "api", "sleep:15", "api"]
+        self.assertEqual(
+            self._exercise_gate(script, [empty, answer("queued"), answer("in_progress"), good]),
+            (0, 4, expected_poll_events),
+        )
+        # Removing the polling delay must be observable in the recorded event stream.
+        no_sleep_script = script.replace("sleep 15", ":")
+        self.assertNotEqual(no_sleep_script, script)
+        self.assertEqual(
+            self._exercise_gate(no_sleep_script, [empty, answer("queued"), answer("in_progress"), good])[2],
+            ["api", "api", "api", "api"],
+        )
         for bad in [answer("completed", "failure"), answer("completed", "cancelled"),
                     answer("completed", "success", "2" * 40), (endpoint, {})]:
             with self.subTest(bad=bad):
-                rc, calls = self._exercise_gate(script, [bad, good])
+                rc, calls, events = self._exercise_gate(script, [bad, good])
                 self.assertNotEqual(rc, 0)
                 self.assertEqual(calls, 1)
-        rc, calls = self._exercise_gate(script, [empty] * 81 + [good])
+                self.assertEqual(events, ["api"])
+        rc, calls, events = self._exercise_gate(script, [empty] * 81 + [good])
         self.assertNotEqual(rc, 0)
         self.assertEqual(calls, 81)
+        self.assertEqual(events, (["api", "sleep:15"] * 80) + ["api"])
 
     def test_publish_requires_a_live_matching_tag_and_unchanged_digest(self):
         script = self.pub_steps[-1]["run"]
@@ -272,10 +292,120 @@ sleep() { [[ "$#" == 1 && "$1" == 15 ]]; }
             return "git/ref/tags/v1.2.3", {"ref": "refs/tags/v1.2.3", "object": obj}
         annotated = "git/tags/" + tag["sha"], {"sha": tag["sha"], "object": commit}
         for responses in ([lookup(commit)], [lookup(tag), annotated]):
-            self.assertEqual(self._exercise_gate(script, responses, publish=True), (0, len(responses)))
+            self.assertEqual(
+                self._exercise_gate(script, responses, publish=True),
+                (0, len(responses), ["api"] * len(responses)),
+            )
         for responses in ([], [lookup(tag)], [lookup(dict(commit, sha="3" * 40))], [lookup(dict(commit, type="tree"))]):
             self.assertNotEqual(self._exercise_gate(script, responses)[0], 0)
-        self.assertNotEqual(self._exercise_gate(script, [lookup(commit)], digest="4" * 64)[0], 0)
+        for bad_digest in ("4" * 64, ""):
+            with self.subTest(digest=bad_digest):
+                rc, _calls, _events = self._exercise_gate(
+                    script, [lookup(commit)], digest=bad_digest, publish=False
+                )
+                self.assertNotEqual(rc, 0)
+
+    def test_sync_rejects_symlinked_server_json_and_writes_atomically(self) -> None:
+        if sys.version_info < (3, 11):
+            self.skipTest("publish-mcp-registry.yml runs on Python 3.12 with stdlib tomllib")
+        if os.name != "posix":
+            self.skipTest("Symlink and atomic inode checks require POSIX")
+
+        script = _sync_body(self.sync_script)
+        base_pyproject = re.sub(
+            r'(?m)^version = "[^"]+"$',
+            'version = "1.2.3"',
+            (ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+            count=1,
+        )
+        base_server = (ROOT / "server.json").read_text(encoding="utf-8")
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
+        env["GITHUB_REF"] = "refs/tags/v1.2.3"
+
+        def _invoke(work: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-I", "-", "refs/tags/v1.2.3"],
+                input=script,
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # 1. Checked-in symlink to a writable JSON file outside the checkout must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            target = outside / "target.json"
+            target.write_text(base_server, encoding="utf-8")
+            target_bytes = target.read_bytes()
+
+            work = root / "checkout"
+            work.mkdir()
+            (work / "pyproject.toml").write_text(base_pyproject, encoding="utf-8")
+            (work / "server.json").symlink_to(target)
+
+            proc = _invoke(work)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("regular file", proc.stderr)
+            self.assertEqual(target.read_bytes(), target_bytes)
+            self.assertTrue((work / "server.json").is_symlink())
+            self.assertEqual(list(work.glob(".server.json.*.tmp")), [])
+
+        # 2. Dangling symlink and directory at server.json must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "checkout"
+            work.mkdir()
+            (work / "pyproject.toml").write_text(base_pyproject, encoding="utf-8")
+            missing_target = root / "must-not-be-created.json"
+            (work / "server.json").symlink_to(missing_target)
+            proc = _invoke(work)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(missing_target.exists())
+
+            (work / "server.json").unlink()
+            (work / "server.json").mkdir()
+            proc_dir = _invoke(work)
+            self.assertNotEqual(proc_dir.returncode, 0)
+            self.assertIn("regular file", proc_dir.stderr)
+
+        # 3. Symlinked pyproject.toml must also fail closed without mutating server.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_py = root / "outside.toml"
+            outside_py.write_text(base_pyproject, encoding="utf-8")
+            work = root / "checkout"
+            work.mkdir()
+            (work / "pyproject.toml").symlink_to(outside_py)
+            (work / "server.json").write_text(base_server, encoding="utf-8")
+            orig_bytes = (work / "server.json").read_bytes()
+            proc = _invoke(work)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("regular file", proc.stderr)
+            self.assertEqual((work / "server.json").read_bytes(), orig_bytes)
+
+        # 4. Regular server.json is atomically replaced in place (new inode, mode preserved, no leftover tmp).
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "pyproject.toml").write_text(base_pyproject, encoding="utf-8")
+            server_path = work / "server.json"
+            server_path.write_text(base_server, encoding="utf-8")
+            server_path.chmod(0o640)
+            before_stat = server_path.lstat()
+
+            proc = _invoke(work)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            after_stat = server_path.lstat()
+            self.assertTrue(stat.S_ISREG(after_stat.st_mode))
+            self.assertNotEqual(after_stat.st_ino, before_stat.st_ino)
+            self.assertEqual(stat.S_IMODE(after_stat.st_mode), 0o640)
+            self.assertEqual(list(work.glob(".server.json.*.tmp")), [])
+            updated_doc = json.loads(server_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_doc["version"], "1.2.3")
+            self.validator.validate_official_server_json(server_path, expect_packages=True)
 
     def test_sync_accepts_matching_tag_and_rejects_mismatched_or_invalid_tags(self) -> None:
         proc, doc, _ = self._run_sync_step(
@@ -455,7 +585,8 @@ class TestCompositeActionAndCiWorkflow(unittest.TestCase):
             fake_bin = root / "bin"
             fake_bin.mkdir()
             # Run the real installation script. Stand in solely for venv and pip,
-            # capturing the actual argument and working directory without network I/O.
+            # capturing the actual NUL-delimited argument vector, pip env isolation,
+            # post-install check, and working directory without network I/O.
             for name in ("python", "python3"):
                 _make_executable(
                     fake_bin / name,
@@ -468,19 +599,34 @@ mkdir -p "$(dirname "$dst")"
 cat > "$dst" <<'PYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$#" == 8 && "$1" == -I && "$2" == -m && "$3" == pip && "$4" == install ]] || exit 12
-printf '%s\n%s' "$PWD" "$8" > "$CAPTURE"
+if [[ "${1:-}" == -I && "${2:-}" == -m && "${3:-}" == pip ]]; then
+  printf '%s\0' "$PWD" "${PIP_CONFIG_FILE:-}" "${PIP_TARGET:-}" "${PIP_USER:-}" "${PIP_PREFIX:-}" "${VIRTUAL_ENV:-}" > "$CAPTURE_META"
+  printf '%s\0' "$@" > "$CAPTURE_PIP"
+elif [[ "${1:-}" == -I && "${2:-}" == -c ]]; then
+  printf '%s\0' "$@" > "$CAPTURE_CHECK"
+else
+  exit 12
+fi
 PYTHON
 chmod +x "$dst"
 ''',
                 )
-            capture = root / "received"
+            capture_meta = root / "received-meta"
+            capture_pip = root / "received-pip"
+            capture_check = root / "received-check"
             env = {
                 "PATH": f"{fake_bin}:/usr/bin:/bin",
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_ACTION_PATH": str(root / "installed-action"),
                 "GITHUB_OUTPUT": str(root / "gh-output"),
-                "CAPTURE": str(capture),
+                "CAPTURE_META": str(capture_meta),
+                "CAPTURE_PIP": str(capture_pip),
+                "CAPTURE_CHECK": str(capture_check),
+                "PIP_TARGET": str(root / "hostile-target"),
+                "PIP_USER": "1",
+                "PIP_PREFIX": str(root / "hostile-prefix"),
+                "PIP_CONFIG_FILE": str(root / "hostile-pip.conf"),
+                "VIRTUAL_ENV": str(root / "hostile-venv"),
             }
             cases = [
                 ("Linux", "./subdir", f"{work}/./subdir"),
@@ -506,14 +652,55 @@ chmod +x "$dst"
                 cases.append(("Linux", spec, spec))
             for runner, source, expected in cases:
                 with self.subTest(runner=runner, source=source):
-                    capture.write_text("", encoding="utf-8")
+                    for p in (capture_meta, capture_pip, capture_check):
+                        p.write_bytes(b"")
                     proc = subprocess.run(
                         [BASH_BIN, "-c", install["run"]], cwd=work,
                         env={**env, "RUNNER_OS": runner, "QP_PACKAGE_SOURCE": source},
                         capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertEqual(capture.read_text(encoding="utf-8"), f"{runner_temp}\n{expected}")
+                    raw_meta = capture_meta.read_bytes()
+                    self.assertTrue(raw_meta.endswith(b"\0"))
+                    meta = [x.decode("utf-8") for x in raw_meta[:-1].split(b"\0")]
+                    self.assertEqual(
+                        meta,
+                        [str(runner_temp), "nul" if runner == "Windows" else "/dev/null", "", "", "", ""],
+                    )
+                    raw_pip = capture_pip.read_bytes()
+                    self.assertTrue(raw_pip.endswith(b"\0"))
+                    pip_argv = [x.decode("utf-8") for x in raw_pip[:-1].split(b"\0")]
+                    self.assertEqual(
+                        pip_argv,
+                        [
+                            "-I",
+                            "-m",
+                            "pip",
+                            "install",
+                            "--isolated",
+                            "--disable-pip-version-check",
+                            "--no-input",
+                            "--quiet",
+                            expected,
+                            "cryptography>=41",
+                        ],
+                    )
+                    raw_check = capture_check.read_bytes()
+                    self.assertTrue(raw_check.endswith(b"\0"))
+                    check_argv = [x.decode("utf-8") for x in raw_check[:-1].split(b"\0")]
+                    self.assertEqual(len(check_argv), 4)
+                    self.assertEqual(check_argv[:2], ["-I", "-c"])
+                    self.assertEqual(Path(check_argv[3]).parent, runner_temp)
+
+            # Leading-dash package-source values must be rejected before invoking pip.
+            capture_pip.write_bytes(b"")
+            bad_proc = subprocess.run(
+                [BASH_BIN, "-c", install["run"]], cwd=work,
+                env={**env, "RUNNER_OS": "Linux", "QP_PACKAGE_SOURCE": "--target=/tmp/outside"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertEqual(capture_pip.read_bytes(), b"")
 
     def test_action_install_step_resolves_windows_and_posix_venv_interpreters(self) -> None:
         if BASH_BIN is None:
@@ -521,123 +708,320 @@ chmod +x "$dst"
         _, install_step = _find_step(self.action["runs"]["steps"], step_id="install")
         install_script = install_step["run"]
 
-        # 1. Windows runner: invokes `python -I -m venv`, uses Scripts/python.exe for pip and python_bin output.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            pip_log = root / "win_pip.log"
-            gh_out = root / "win.out"
-            gh_out.write_text("", encoding="utf-8")
-            action_dir = root / "action_src"
-            action_dir.mkdir()
-            runner_temp = root / "temp"
-            runner_temp.mkdir()
+        variants = [
+            ("Windows", "python", "python3", "Scripts/python.exe", "nul"),
+            ("Linux", "python3", "python", "bin/python", "/dev/null"),
+        ]
+        for runner_os, expected_py, forbidden_py, rel_venv_py, expected_null_dev in variants:
+            with self.subTest(runner_os=runner_os), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                pip_log = root / "pip.nul"
+                env_log = root / "env.nul"
+                check_log = root / "check.nul"
+                gh_out = root / "gh.out"
+                gh_out.write_text("", encoding="utf-8")
+                action_dir = root / "action_src"
+                action_dir.mkdir()
+                runner_temp = root / "temp"
+                runner_temp.mkdir()
 
-            _make_executable(
-                fake_bin / "python3",
-                '#!/usr/bin/env bash\necho "UNEXPECTED python3 ON WINDOWS" >&2\nexit 99\n',
-            )
-            _make_executable(
-                fake_bin / "python",
-                f"""#!/usr/bin/env bash
+                _make_executable(
+                    fake_bin / forbidden_py,
+                    f'#!/usr/bin/env bash\necho "UNEXPECTED {forbidden_py} ON {runner_os}" >&2\nexit 99\n',
+                )
+                _make_executable(
+                    fake_bin / expected_py,
+                    f"""#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then
   venv_dir="$4"
-  mkdir -p "${{venv_dir}}/Scripts"
-  cat > "${{venv_dir}}/Scripts/python.exe" <<'EOF'
+  venv_py="${{venv_dir}}/{rel_venv_py}"
+  mkdir -p "$(dirname "${{venv_py}}")"
+  cat > "${{venv_py}}" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\\n' "$*" > "{pip_log}"
+set -euo pipefail
+if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "pip" ]]; then
+  printf '%s\\0' "$@" > "{pip_log}"
+  printf '%s\\0' "${{PIP_CONFIG_FILE:-}}" "${{PIP_TARGET:-}}" "${{PIP_USER:-}}" "${{PIP_PREFIX:-}}" "${{VIRTUAL_ENV:-}}" > "{env_log}"
+elif [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-c" ]]; then
+  printf '%s\\0' "$@" > "{check_log}"
+else
+  echo "Unexpected venv python args: $*" >&2
+  exit 97
+fi
 EOF
-  chmod +x "${{venv_dir}}/Scripts/python.exe"
+  chmod +x "${{venv_py}}"
   exit 0
 fi
-echo "Unexpected python args: $*" >&2
+echo "Unexpected {expected_py} args: $*" >&2
 exit 98
 """,
-            )
-            env = {
-                "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
-                "RUNNER_OS": "Windows",
-                "RUNNER_TEMP": str(runner_temp),
-                "GITHUB_ACTION_PATH": str(action_dir),
-                "GITHUB_OUTPUT": str(gh_out),
-                "QP_PACKAGE_SOURCE": "",
-            }
-            proc = subprocess.run(
-                [BASH_BIN, "-c", install_script],
-                cwd=str(root),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            out_lines = gh_out.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(out_lines), 1)
-            self.assertTrue(out_lines[0].startswith("python_bin="))
-            self.assertTrue(out_lines[0].endswith("/Scripts/python.exe"), out_lines[0])
-            pip_args = pip_log.read_text(encoding="utf-8").strip()
-            self.assertIn("-I -m pip install", pip_args)
-            self.assertIn(f"{action_dir}[cryptography]", pip_args)
+                )
+                env = {
+                    "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                    "RUNNER_OS": runner_os,
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_ACTION_PATH": str(action_dir),
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "QP_PACKAGE_SOURCE": "",
+                    "PIP_TARGET": str(root / "redirected-target"),
+                    "PIP_CONFIG_FILE": str(root / "evil-pip.conf"),
+                    "PIP_USER": "1",
+                    "PIP_PREFIX": str(root / "redirected-prefix"),
+                    "VIRTUAL_ENV": str(root / "outer-venv"),
+                }
+                proc = subprocess.run(
+                    [BASH_BIN, "-c", install_script],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out_lines = gh_out.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(out_lines), 1)
+                self.assertTrue(out_lines[0].startswith("python_bin="))
+                self.assertTrue(out_lines[0].endswith("/" + rel_venv_py), out_lines[0])
+                raw_pip = pip_log.read_bytes()
+                self.assertTrue(raw_pip.endswith(b"\0"))
+                pip_argv = [arg.decode("utf-8") for arg in raw_pip[:-1].split(b"\0")]
+                self.assertEqual(
+                    pip_argv,
+                    [
+                        "-I",
+                        "-m",
+                        "pip",
+                        "install",
+                        "--isolated",
+                        "--disable-pip-version-check",
+                        "--no-input",
+                        "--quiet",
+                        str(action_dir),
+                        "cryptography>=41",
+                    ],
+                )
+                raw_env = env_log.read_bytes()
+                self.assertTrue(raw_env.endswith(b"\0"))
+                pip_env = [val.decode("utf-8") for val in raw_env[:-1].split(b"\0")]
+                self.assertEqual(pip_env, [expected_null_dev, "", "", "", ""])
+                raw_check = check_log.read_bytes()
+                self.assertTrue(raw_check.endswith(b"\0"))
+                check_argv = [arg.decode("utf-8") for arg in raw_check[:-1].split(b"\0")]
+                self.assertEqual(len(check_argv), 4)
+                self.assertEqual(check_argv[:2], ["-I", "-c"])
+                emitted_py = out_lines[0].split("=", 1)[1]
+                self.assertEqual(check_argv[3], str(Path(emitted_py).parents[1]))
 
-        # 2. Linux runner: invokes `python3 -I -m venv`, uses bin/python for pip and python_bin output.
+    def test_action_install_with_local_dir_and_wheel_verifies_signed_bundle_in_isolated_venv(self) -> None:
+        if BASH_BIN is None:
+            self.skipTest("POSIX shell fixture requires a POSIX host with Bash")
+        crypto_spec = importlib.util.find_spec("cryptography")
+        if crypto_spec is None or not crypto_spec.origin:
+            self.skipTest("Local cryptography package required for offline signed verification fixture")
+
+        # Keep action.yml's independent cryptography requirement aligned with pyproject.toml.
+        pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('cryptography = ["cryptography>=41"]', pyproject_text)
+
+        _, install_step = _find_step(self.action["runs"]["steps"], step_id="install")
+        _, verify_step = _find_step(self.action["runs"]["steps"], step_id="verify")
+        crypto_site_packages = Path(crypto_spec.origin).resolve().parent.parent
+
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            pip_log = root / "posix_pip.log"
-            gh_out = root / "posix.out"
-            gh_out.write_text("", encoding="utf-8")
-            action_dir = root / "action_src"
-            action_dir.mkdir()
+            root = Path(tmp).resolve()
+            work = root / "workspace"
+            work.mkdir()
             runner_temp = root / "temp"
             runner_temp.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            outside_target = root / "outside_target"
+            outside_target.mkdir()
+            bad_pip_conf = root / "bad_pip.conf"
+            bad_pip_conf.write_text(f"[global]\ntarget = {outside_target}\n", encoding="utf-8")
 
-            _make_executable(
-                fake_bin / "python",
-                '#!/usr/bin/env bash\necho "UNEXPECTED python ON LINUX" >&2\nexit 99\n',
+            # Prepare a plain local package directory (no extras) and a plain .whl archive.
+            local_pkg = work / "local_pkg"
+            shutil.copytree(ROOT / "src" / "quorumproof_verify", local_pkg / "src" / "quorumproof_verify")
+            (work / "dist").mkdir()
+            wheel_path = work / "dist" / "quorumproof_verify-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel_path, "w") as zf:
+                src_root = ROOT / "src" / "quorumproof_verify"
+                for item in sorted(src_root.rglob("*")):
+                    if item.is_file() and "__pycache__" not in item.parts:
+                        zf.write(item, f"quorumproof_verify/{item.relative_to(src_root).as_posix()}")
+
+            # Synthetic offline pip engine using only stdlib + preinstalled local cryptography copy.
+            fake_pip_py = root / "fake_pip.py"
+            fake_pip_py.write_text(
+                """import os, pathlib, shutil, sys, zipfile
+
+venv_dir = pathlib.Path(sys.argv[1]).resolve()
+crypto_sp = pathlib.Path(sys.argv[2]).resolve()
+args = sys.argv[3:]
+assert args[:4] == ["-I", "-m", "pip", "install"], f"unexpected pip args: {args!r}"
+
+isolated = "--isolated" in args
+reqs = [a for a in args[4:] if not a.startswith("-")]
+mode = os.environ.get("FAKE_PIP_MODE", "normal")
+
+site_packages = next((venv_dir / "lib").glob("python*/site-packages"))
+# Simulate PIP_TARGET redirecting install outside the venv if isolation was not enforced.
+if (not isolated and os.environ.get("PIP_TARGET")) or mode == "redirect_outside":
+    dest = pathlib.Path(os.environ.get("FAKE_OUTSIDE_DEST", ""))
+else:
+    dest = site_packages
+if os.environ.get("PIP_CONFIG_FILE") != "/dev/null":
+    raise SystemExit(f"Expected PIP_CONFIG_FILE=/dev/null, got {os.environ.get('PIP_CONFIG_FILE')!r}")
+
+pkg_spec = reqs[0]
+spec_path = pathlib.Path(pkg_spec.split("[", 1)[0])
+if mode == "symlink_outside":
+    outside_pkg = pathlib.Path(os.environ["FAKE_OUTSIDE_DEST"]) / "quorumproof_verify"
+    if outside_pkg.exists():
+        shutil.rmtree(outside_pkg)
+    shutil.copytree(spec_path / "src" / "quorumproof_verify", outside_pkg)
+    (site_packages / "quorumproof_verify").symlink_to(outside_pkg, target_is_directory=True)
+elif spec_path.is_dir():
+    shutil.copytree(spec_path / "src" / "quorumproof_verify", dest / "quorumproof_verify")
+elif spec_path.is_file() and spec_path.suffix == ".whl":
+    with zipfile.ZipFile(spec_path, "r") as zf:
+        zf.extractall(dest)
+else:
+    raise SystemExit(f"Unsupported synthetic package source: {pkg_spec!r}")
+
+# Install cryptography ONLY when explicitly requested as a requirement (or extra) and not suppressed.
+has_crypto_req = any(r.startswith("cryptography") or "[cryptography]" in r for r in reqs)
+if has_crypto_req and mode != "omit_cryptography":
+    for entry in crypto_sp.iterdir():
+        lname = entry.name.lower()
+        if any(k in lname for k in ("cryptography", "cffi", "pycparser", "_cffi_backend")):
+            target = dest / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True)
+            elif entry.is_file():
+                shutil.copy2(entry, target)
+""",
+                encoding="utf-8",
             )
+
             _make_executable(
                 fake_bin / "python3",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
-if [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then
+if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "venv" ]]; then
   venv_dir="$4"
-  mkdir -p "${{venv_dir}}/bin"
-  cat > "${{venv_dir}}/bin/python" <<'EOF'
+  "{sys.executable}" -I -m venv --without-pip "${{venv_dir}}"
+  mv "${{venv_dir}}/bin/python" "${{venv_dir}}/bin/python.real"
+  cat > "${{venv_dir}}/bin/python" <<'WRAPPER'
 #!/usr/bin/env bash
-printf '%s\\n' "$*" > "{pip_log}"
-EOF
+set -euo pipefail
+if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "pip" ]]; then
+  exec "{sys.executable}" -I "{fake_pip_py}" "${{0%/bin/python}}" "{crypto_site_packages}" "$@"
+fi
+exec "${{0}}.real" "$@"
+WRAPPER
   chmod +x "${{venv_dir}}/bin/python"
   exit 0
 fi
-echo "Unexpected python3 args: $*" >&2
-exit 98
+exec "{sys.executable}" "$@"
 """,
             )
-            env = {
+
+            base_env = {
                 "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
                 "RUNNER_OS": "Linux",
                 "RUNNER_TEMP": str(runner_temp),
-                "GITHUB_ACTION_PATH": str(action_dir),
-                "GITHUB_OUTPUT": str(gh_out),
-                "QP_PACKAGE_SOURCE": "",
+                "GITHUB_ACTION_PATH": str(ROOT),
+                "PIP_TARGET": str(outside_target),
+                "PIP_CONFIG_FILE": str(bad_pip_conf),
+                "PIP_USER": "1",
+                "PIP_PREFIX": str(outside_target),
+                "VIRTUAL_ENV": str(outside_target),
+                "FAKE_OUTSIDE_DEST": str(outside_target),
             }
-            proc = subprocess.run(
-                [BASH_BIN, "-c", install_script],
-                cwd=str(root),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            out_lines = gh_out.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(out_lines), 1)
-            self.assertTrue(out_lines[0].endswith("/bin/python"), out_lines[0])
-            pip_args = pip_log.read_text(encoding="utf-8").strip()
-            self.assertIn("-I -m pip install", pip_args)
+
+            # 1. Both a plain local directory and a plain wheel install cryptography independently
+            #    inside the isolated venv and pass signed Ed25519 verification end-to-end.
+            for label, pkg_source in (
+                ("local_directory", "./local_pkg"),
+                ("wheel", "dist/quorumproof_verify-0.1.0-py3-none-any.whl"),
+            ):
+                with self.subTest(source=label):
+                    gh_out = root / f"{label}.out"
+                    gh_out.write_text("", encoding="utf-8")
+                    install_proc = subprocess.run(
+                        [BASH_BIN, "-c", install_step["run"]],
+                        cwd=work,
+                        env={**base_env, "GITHUB_OUTPUT": str(gh_out), "QP_PACKAGE_SOURCE": pkg_source},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(install_proc.returncode, 0, install_proc.stderr)
+                    out_lines = gh_out.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(out_lines), 1)
+                    python_bin = out_lines[0].split("=", 1)[1]
+
+                    verify_out = root / f"{label}.verify.out"
+                    verify_sum = root / f"{label}.verify.md"
+                    verify_out.write_text("", encoding="utf-8")
+                    verify_sum.write_text("", encoding="utf-8")
+                    verify_proc = subprocess.run(
+                        [BASH_BIN, "-c", verify_step["run"]],
+                        cwd=ROOT,
+                        env={
+                            "PATH": base_env["PATH"],
+                            "RUNNER_OS": "Linux",
+                            "RUNNER_TEMP": str(runner_temp),
+                            "GITHUB_ACTION_PATH": str(ROOT),
+                            "GITHUB_OUTPUT": str(verify_out),
+                            "GITHUB_STEP_SUMMARY": str(verify_sum),
+                            "QP_BUNDLE_DIR": "tests/fixtures/action/pass_bundle",
+                            "QP_PUBKEY": "tests/fixtures/action/demo-pub.pem",
+                            "QP_ALLOW_LEGACY_SIG": "false",
+                            "QP_ALLOW_UNSIGNED": "false",
+                            "QP_FAIL_ON_HOLD": "true",
+                            "QP_PYTHON_BIN": python_bin,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(verify_proc.returncode, 0, verify_proc.stderr)
+                    outputs = dict(
+                        line.split("=", 1) for line in verify_out.read_text(encoding="utf-8").splitlines() if "=" in line
+                    )
+                    self.assertEqual(outputs["verdict"], "PASS_READY_FOR_RELEASE")
+                    self.assertEqual(outputs["signature_verified"], "true")
+                    self.assertEqual(outputs["action_exit_code"], "0")
+
+            # 2. Post-install check fails closed if installation lands outside the venv or omits cryptography.
+            for failure_mode in ("redirect_outside", "symlink_outside", "omit_cryptography"):
+                with self.subTest(failure_mode=failure_mode):
+                    fail_out = root / f"{failure_mode}.out"
+                    fail_out.write_text("", encoding="utf-8")
+                    outside_case = root / f"outside_{failure_mode}"
+                    outside_case.mkdir()
+                    proc = subprocess.run(
+                        [BASH_BIN, "-c", install_step["run"]],
+                        cwd=work,
+                        env={
+                            **base_env,
+                            "GITHUB_OUTPUT": str(fail_out),
+                            "QP_PACKAGE_SOURCE": "./local_pkg",
+                            "FAKE_PIP_MODE": failure_mode,
+                            "FAKE_OUTSIDE_DEST": str(outside_case),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(fail_out.read_text(encoding="utf-8"), "")
 
     def test_action_verify_step_windows_skip_install_and_no_crlf_pollution(self) -> None:
         if BASH_BIN is None:
@@ -653,9 +1037,10 @@ exit 98
             (action_dir / "scripts").mkdir(parents=True)
             runner_temp = root / "temp"
             runner_temp.mkdir()
-            bundle_rel = root / "workspace" / "bundle"
+            workspace = root / "workspace"
+            bundle_rel = workspace / "bundle"
             bundle_rel.mkdir(parents=True)
-            pubkey_rel = root / "workspace" / "key.pem"
+            pubkey_rel = workspace / "key.pem"
             pubkey_rel.write_text("dummy\n", encoding="utf-8")
             capture_path = root / "captured.json"
             crlf_marker = root / "emitted-crlf"
@@ -703,20 +1088,21 @@ pathlib.Path({str(capture_path)!r}).write_text(
             }
             proc = subprocess.run(
                 [BASH_BIN, "-c", verify_script],
-                cwd=str(root / "workspace"),
+                cwd=str(workspace),
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(crlf_marker.read_bytes(), b"11")
+            self.assertEqual(crlf_marker.read_bytes(), b"1")
             captured = json.loads(capture_path.read_text(encoding="utf-8"))
             self.assertEqual(captured["bundle_dir"], str(bundle_rel.resolve()))
             self.assertEqual(captured["pubkey"], str(pubkey_rel.resolve()))
             self.assertNotIn("\r", captured["bundle_dir"])
             self.assertNotIn("\r", captured["pubkey"])
             self.assertEqual(Path(captured["cwd"]).resolve(), runner_temp.resolve())
+            self.assertEqual(list(runner_temp.glob("qp-paths.*")), [])
 
             # Tilde paths must remain unprefixed by workspace CWD so run_verify.py handles expanduser().
             env_tilde = dict(env)
@@ -724,17 +1110,60 @@ pathlib.Path({str(capture_path)!r}).write_text(
             env_tilde["QP_PUBKEY"] = "~/key.pem"
             proc_tilde = subprocess.run(
                 [BASH_BIN, "-c", verify_script],
-                cwd=str(root / "workspace"),
+                cwd=str(workspace),
                 env=env_tilde,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(proc_tilde.returncode, 0, proc_tilde.stderr)
-            self.assertEqual(crlf_marker.read_bytes(), b"1111")
+            self.assertEqual(crlf_marker.read_bytes(), b"11")
             captured_tilde = json.loads(capture_path.read_text(encoding="utf-8"))
             self.assertEqual(captured_tilde["bundle_dir"], "~/bundle")
             self.assertEqual(captured_tilde["pubkey"], "~/key.pem")
+
+            # Valid POSIX filenames containing trailing/embedded CR or LF must be preserved verbatim.
+            posix_env = {
+                **env,
+                "RUNNER_OS": "Linux",
+                "QP_PYTHON_BIN": sys.executable,
+            }
+            for suffix in ("\n", "\r", "\r\n"):
+                with self.subTest(suffix=suffix):
+                    b_name = f"bundle{suffix}"
+                    k_name = f"key{suffix}"
+                    (workspace / b_name).mkdir()
+                    (workspace / k_name).write_text("dummy\n", encoding="utf-8")
+                    proc_special = subprocess.run(
+                        [BASH_BIN, "-c", verify_script],
+                        cwd=str(workspace),
+                        env={**posix_env, "QP_BUNDLE_DIR": b_name, "QP_PUBKEY": k_name},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc_special.returncode, 0, proc_special.stderr)
+                    captured_special = json.loads(capture_path.read_text(encoding="utf-8"))
+                    expected_bundle = os.path.join(str(workspace.resolve()), b_name)
+                    expected_key = os.path.join(str(workspace.resolve()), k_name)
+                    self.assertEqual(captured_special["bundle_dir"], expected_bundle)
+                    self.assertEqual(captured_special["pubkey"], expected_key)
+                    self.assertTrue(Path(captured_special["bundle_dir"]).is_dir())
+                    self.assertTrue(Path(captured_special["pubkey"]).is_file())
+                    self.assertEqual(list(runner_temp.glob("qp-paths.*")), [])
+
+            proc_tilde_crlf = subprocess.run(
+                [BASH_BIN, "-c", verify_script],
+                cwd=str(workspace),
+                env={**posix_env, "QP_BUNDLE_DIR": "~/bundle\n", "QP_PUBKEY": "~/key\r"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_tilde_crlf.returncode, 0, proc_tilde_crlf.stderr)
+            captured_tc = json.loads(capture_path.read_text(encoding="utf-8"))
+            self.assertEqual(captured_tc["bundle_dir"], "~/bundle\n")
+            self.assertEqual(captured_tc["pubkey"], "~/key\r")
 
     def test_ci_yml_permissions_pinning_windows_self_test_and_hold_blocking(self) -> None:
         self.assertEqual(self.ci.get("permissions"), {"contents": "read"})

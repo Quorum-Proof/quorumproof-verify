@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,31 @@ def _assert_unique_output(out_text: str, key: str, expected: str) -> None:
     lines = [line for line in out_text.split("\n") if line != ""]
     matches = [line for line in lines if line.startswith((f"{key}=", f"{key}<<"))]
     assert matches == [f"{key}={expected}"], f"Expected single {key}={expected!r}, got {matches!r}"
+
+
+def _parse_github_outputs(out_text: str) -> dict[str, str]:
+    """Parse LF-delimited key=value pairs using GitHub Actions last-value-wins semantics."""
+    assert "\r" not in out_text and out_text.endswith("\n")
+    parsed: dict[str, str] = {}
+    for line in out_text.split("\n"):
+        if "=" in line:
+            key, value = line.split("=", 1)
+            parsed[key] = value
+    return parsed
+
+
+def _minimal_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal subprocess environment without leaking CI credentials or unrelated Python settings."""
+    env = {
+        k: os.environ[k]
+        for k in ("PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR")
+        if k in os.environ
+    }
+    env["PYTHONPATH"] = str(ROOT / "src")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _valid_check(*, passed: bool = True) -> dict[str, Any]:
@@ -884,7 +910,6 @@ def test_action_runner_pass_hold_tamper_wrong_key_and_unsigned(tmp_path: Path, m
     assert rep_unsigned["signature_verified"] is False
 
 def test_output_rollback_and_duplicate_formats(tmp_path, monkeypatch):
-    import pytest
     with pytest.raises(AssertionError):
         _assert_unique_output("key=x\nkey<<END\nx\nEND\n", "key", "x")
     with pytest.raises(AssertionError):
@@ -893,16 +918,34 @@ def test_output_rollback_and_duplicate_formats(tmp_path, monkeypatch):
     path = tmp_path / "result"
     path.write_bytes(b"before=keep\n")
     monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+
     def partial(target, text):
         target.write(text[:5])
         raise OSError("interrupted")
+
     monkeypatch.setattr(mod, "_write_text_append", partial)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="interrupted"):
         mod._write_outputs({"test": "yes"})
-    assert path.read_bytes() == b"before=keep\n"
+    # Shared destinations are never truncated on failure; prior content stays intact.
+    assert path.read_bytes().startswith(b"before=keep\n")
+
+    # A subsequent append starts on a fresh line so override keys remain valid.
+    monkeypatch.undo()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(path))
+    mod._write_outputs({"test": "override"})
+    parsed = _parse_github_outputs(path.read_bytes().decode("utf-8"))
+    assert parsed["before"] == "keep"
+    assert parsed["test"] == "override"
 
 
-@pytest.mark.parametrize("argv", [["--bundle-dir"], ["--not-an-option"], ["--allow-unsig", "true"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--bundle-dir"],
+        ["--bundle-dir", str(FIXTURES / "pass_bundle"), "--not-an-option"],
+        ["--bundle-dir", str(FIXTURES / "pass_bundle"), "--allow-unsig", "true"],
+    ],
+)
 def test_bad_arguments_return_structured_failure(tmp_path, monkeypatch, capsys, argv):
     runner = _load_runner()
     out = tmp_path / "outputs"
@@ -911,6 +954,18 @@ def test_bad_arguments_return_structured_failure(tmp_path, monkeypatch, capsys, 
     assert runner.main(argv) == 3
     assert json.loads(capsys.readouterr().out)["error"] == "INVALID_ARGUMENTS"
     _assert_unique_output(out.read_bytes().decode("utf-8"), "exit_code", "3")
+
+    # Control: the fully spelled option succeeds with the same bundle.
+    ok_out = tmp_path / "outputs_ok"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(ok_out))
+    assert runner.main(
+        ["--bundle-dir", str(FIXTURES / "pass_bundle"), "--allow-unsigned", "true"]
+    ) == 0
+    ok_rep = json.loads(capsys.readouterr().out)
+    assert ok_rep["verdict"] == "INTEGRITY_OK_UNSIGNED"
+    assert ok_rep["error"] is None
+    _assert_unique_output(ok_out.read_bytes().decode("utf-8"), "exit_code", "0")
+
     with pytest.raises(SystemExit) as help_exit:
         runner.main(["--help"])
     assert help_exit.value.code == 0
@@ -926,7 +981,7 @@ def test_summary_identifiers_roundtrip_and_remain_distinct():
 
 
 @pytest.mark.parametrize("failure", ["stdout-write", "stdout-flush", "outputs"])
-def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, failure):
+def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, capsys, failure):
     runner = _load_runner()
     out, summary = tmp_path / "out", tmp_path / "summary"
     for name, path in [("GITHUB_OUTPUT", out), ("GITHUB_STEP_SUMMARY", summary)]:
@@ -947,15 +1002,24 @@ def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, fa
         getattr(stdout, failure.split("-")[1]).side_effect = BrokenPipeError("closed")
         monkeypatch.setattr(runner.sys, "stdout", stdout)
     rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    captured = capsys.readouterr()
     assert rc == 3
     code = "GITHUB_OUTPUT_WRITE_FAILED" if failure == "outputs" else "STDOUT_WRITE_FAILED"
     assert report["error"] == code
+    if failure == "outputs":
+        # Stdout must emit only the fail-closed failure report, never success.
+        assert "INTEGRITY_OK_UNSIGNED" not in captured.out
+        assert json.loads(captured.out)["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
     for path in [out, summary]:
         text = path.read_bytes().decode("utf-8")
         assert text.startswith("previous\n")
-        assert "INTEGRITY_OK_UNSIGNED" not in text
-        assert text.count("TAMPER_OR_INVALID") == 1
-    _assert_unique_output(out.read_bytes().decode("utf-8"), "action_exit_code", "3")
+        assert "TAMPER_OR_INVALID" in text
+    parsed_out = _parse_github_outputs(out.read_bytes().decode("utf-8"))
+    assert parsed_out["verdict"] == "TAMPER_OR_INVALID"
+    assert parsed_out["action_exit_code"] == "3"
+    assert parsed_out["verifier_exit_code"] == "3"
+    assert parsed_out["exit_code"] == "3"
+    assert parsed_out["signature_verified"] == "false"
     assert code in summary.read_text(encoding="utf-8")
 
 
@@ -965,6 +1029,11 @@ def test_rollback_preserves_replacement_and_concurrent_append(tmp_path, monkeypa
     output = tmp_path / "original"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     output.write_bytes(b"old\n")
+
+    def forbid_ftruncate(*args, **kwargs):
+        raise AssertionError("ftruncate must not be called on shared destinations")
+
+    monkeypatch.setattr(runner.os, "ftruncate", forbid_ftruncate)
 
     def switch(stream, data):
         stream.write(data)
@@ -976,44 +1045,416 @@ def test_rollback_preserves_replacement_and_concurrent_append(tmp_path, monkeypa
     with pytest.raises(OSError, match="interrupted"):
         runner._write_outputs({"id": "x"})
     assert output.read_bytes() == b"replacement\n"
-    assert (tmp_path / "moved").read_bytes() == b"old\n"
+    assert (tmp_path / "moved").read_bytes() == b"old\nid=x\n"
 
     runner = _load_runner()
-    with pytest.raises(OSError, match="Rollback failed"):
+    monkeypatch.setattr(runner.os, "ftruncate", forbid_ftruncate)
+    with pytest.raises(OSError, match="interrupted"):
         with runner._publication(str(output), "first\n"):
             with output.open("ab") as other:
                 other.write(b"second\n")
             raise OSError("interrupted")
-    assert output.read_bytes().endswith(b"second\n")
+    assert output.read_bytes() == b"replacement\nfirst\nsecond\n"
 
 
 def test_publication_serializes_writers(tmp_path):
     runner = _load_runner()
     path = str(tmp_path / "out")
+    probe = (
+        "import importlib.util, sys; "
+        "spec = importlib.util.spec_from_file_location('rv', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "cm = mod._publication(sys.argv[2], 'second\\n'); "
+        "cm.__enter__(); cm.__exit__(None, None, None)"
+    )
+    cmd = [sys.executable, "-B", "-c", probe, str(ROOT / "scripts" / "run_verify.py"), path]
+    env = _minimal_subprocess_env()
+
     with runner._publication(path, "first\n"):
-        with pytest.raises(OSError):
-            with runner._publication(path, "second\n"):
-                pytest.fail("allowed a competing append")
-    assert Path(path).read_bytes() == b"first\n"
+        # Contention from a separate process must fail closed while the lock is held.
+        contended = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=20, env=env
+        )
+        assert contended.returncode != 0
+        assert Path(path).read_bytes() == b"first\n"
+
+    # After the original writer releases its lock, another process succeeds.
+    after_release = subprocess.run(
+        cmd, capture_output=True, text=True, check=False, timeout=20, env=env
+    )
+    assert after_release.returncode == 0, after_release.stderr
+    assert Path(path).read_bytes() == b"first\nsecond\n"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX closed pipe exit semantics")
-def test_cli_closed_stdout_keeps_failure_exit_code(tmp_path):
+def test_cli_closed_stdout_keeps_failure_exit_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("CI_LEAKED_SECRET", "must-not-pass-to-child")
+    monkeypatch.setenv("PYTHONWARNINGS", "error")
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     out = tmp_path / "outputs"
     summary = tmp_path / "summary"
+    env = _minimal_subprocess_env(
+        {"GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
+    )
+    assert "CI_LEAKED_SECRET" not in env
+    assert "PYTHONWARNINGS" not in env
     try:
         proc = subprocess.run(
             [sys.executable, "-B", str(ROOT / "scripts/run_verify.py"),
              "--bundle-dir", str(FIXTURES / "pass_bundle"), "--allow-unsigned", "true"],
             stdout=write_fd, stderr=subprocess.PIPE, check=False, timeout=20,
-            env={**os.environ, "PYTHONPATH": str(ROOT / "src"),
-                 "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)},
+            env=env,
         )
     finally:
         os.close(write_fd)
     assert proc.returncode == 3
     assert json.loads(proc.stderr)["error"] == "STDOUT_WRITE_FAILED"
-    _assert_unique_output(out.read_bytes().decode("utf-8"), "exit_code", "3")
-    assert "INTEGRITY_OK_UNSIGNED" not in summary.read_text(encoding="utf-8")
+    parsed_out = _parse_github_outputs(out.read_bytes().decode("utf-8"))
+    assert parsed_out["verdict"] == "TAMPER_OR_INVALID"
+    assert parsed_out["action_exit_code"] == "3"
+    assert parsed_out["verifier_exit_code"] == "3"
+    assert parsed_out["exit_code"] == "3"
+    summary_text = summary.read_text(encoding="utf-8")
+    assert "TAMPER_OR_INVALID" in summary_text
+    assert "STDOUT_WRITE_FAILED" in summary_text
+
+
+def test_parse_verifier_json_rejects_duplicate_keys_and_nonstandard_constants():
+    runner = _load_runner()
+    assert runner._parse_verifier_json_output('{"verdict": "PASS_READY_FOR_RELEASE", "nested": {"k": 1}}') == {
+        "verdict": "PASS_READY_FOR_RELEASE",
+        "nested": {"k": 1},
+    }
+    for dup_payload in (
+        '{"verdict": "HOLD_REGRESSION_DETECTED", "verdict": "PASS_READY_FOR_RELEASE"}',
+        '{"verdict": "PASS_READY_FOR_RELEASE", "nested": {"a": 1, "a": 2}}',
+    ):
+        with pytest.raises(ValueError, match="duplicate key"):
+            runner._parse_verifier_json_output(dup_payload)
+    for bad_const in (
+        '{"verdict": "PASS_READY_FOR_RELEASE", "val": NaN}',
+        '{"verdict": "PASS_READY_FOR_RELEASE", "val": Infinity}',
+        '{"verdict": "PASS_READY_FOR_RELEASE", "val": -Infinity}',
+    ):
+        with pytest.raises(ValueError, match="nonstandard constant"):
+            runner._parse_verifier_json_output(bad_const)
+
+
+@pytest.mark.parametrize("target", ["summary", "outputs", "outputs_persistent"])
+def test_file_close_errors_prevent_stdout_success_and_classify_destination(
+    tmp_path, monkeypatch, capsys, target
+):
+    runner = _load_runner()
+    out = tmp_path / "out"
+    summary = tmp_path / "summary"
+    out.write_bytes(b"previous=1\n")
+    summary.write_bytes(b"prior\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    real_open = runner._open_publication_stream
+    target_path = summary if target == "summary" else out
+    close_failures_remaining = 2 if target == "outputs_persistent" else 1
+
+    class _FailCloseStream:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+
+        def fileno(self):
+            return self._inner.fileno()
+
+        def seek(self, *args, **kwargs):
+            return self._inner.seek(*args, **kwargs)
+
+        def read(self, *args, **kwargs):
+            return self._inner.read(*args, **kwargs)
+
+        def write(self, data):
+            return self._inner.write(data)
+
+        def flush(self):
+            return self._inner.flush()
+
+        def close(self):
+            self._inner.close()
+            raise OSError(f"simulated {target} close error")
+
+    def wrapped_open(path: str):
+        nonlocal close_failures_remaining
+        stream = real_open(path)
+        if Path(path) == target_path and close_failures_remaining > 0:
+            close_failures_remaining -= 1
+            return _FailCloseStream(stream)
+        return stream
+
+    monkeypatch.setattr(runner, "_open_publication_stream", wrapped_open)
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    captured = capsys.readouterr()
+
+    expected_code = (
+        "STEP_SUMMARY_WRITE_FAILED" if target == "summary" else "GITHUB_OUTPUT_WRITE_FAILED"
+    )
+    assert rc == 3
+    assert report["verdict"] == "TAMPER_OR_INVALID"
+    assert report["error"] == expected_code
+    # Stdout must contain only the fail-closed failure report, never a prior success verdict.
+    assert "INTEGRITY_OK_UNSIGNED" not in captured.out
+    assert json.loads(captured.out)["error"] == expected_code
+    assert captured.err == ""
+
+    if target == "summary":
+        # Output file must never have received success values when summary close failed.
+        out_text = out.read_bytes().decode("utf-8")
+        assert out_text.startswith("previous=1\n")
+        assert "INTEGRITY_OK_UNSIGNED" not in out_text
+        _assert_unique_output(out_text, "verdict", "TAMPER_OR_INVALID")
+        _assert_unique_output(out_text, "action_exit_code", "3")
+        _assert_unique_output(out_text, "exit_code", "3")
+        assert "STEP_SUMMARY_WRITE_FAILED" in summary.read_text(encoding="utf-8")
+    else:
+        assert "GITHUB_OUTPUT_WRITE_FAILED" in summary.read_text(encoding="utf-8")
+        if target == "outputs":
+            parsed = _parse_github_outputs(out.read_bytes().decode("utf-8"))
+            assert parsed["previous"] == "1"
+            assert parsed["verdict"] == "TAMPER_OR_INVALID"
+            assert parsed["action_exit_code"] == "3"
+            assert parsed["exit_code"] == "3"
+        else:
+            assert "Could not publish GITHUB_OUTPUT" in report["message"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink, FIFO, and 0600 mode checks")
+def test_publication_rejects_symlinks_nonregular_and_creates_0600(tmp_path, monkeypatch, capsys):
+    runner = _load_runner()
+
+    # 1. Symlink to an existing regular file must be rejected without modifying the target.
+    real_target = tmp_path / "sensitive_target.txt"
+    real_target.write_bytes(b"untouched\n")
+    link_out = tmp_path / "out_link"
+    link_out.symlink_to(real_target)
+    good_sum = tmp_path / "good_summary.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(link_out))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(good_sum))
+    rc, rep = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    capsys.readouterr()
+    assert rc == 3
+    assert rep["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
+    assert real_target.read_bytes() == b"untouched\n"
+    assert "GITHUB_OUTPUT_WRITE_FAILED" in good_sum.read_text(encoding="utf-8")
+
+    # 2. Dangling symlink must be rejected without creating its target.
+    dangling_target = tmp_path / "must_not_be_created"
+    dangling_link = tmp_path / "dangling_link"
+    dangling_link.symlink_to(dangling_target)
+    with pytest.raises(OSError):
+        with runner._publication(str(dangling_link), "payload\n"):
+            pass
+    assert not dangling_target.exists()
+
+    # 3. FIFO / non-regular file must be rejected promptly without blocking.
+    fifo_path = tmp_path / "named_pipe"
+    os.mkfifo(fifo_path)
+    with pytest.raises(OSError, match="regular file"):
+        with runner._publication(str(fifo_path), "payload\n"):
+            pass
+
+    # 4. Missing destinations are created with explicit 0600 permissions regardless of umask.
+    for test_umask, name in ((0o000, "created_open_umask"), (0o277, "created_tight_umask")):
+        old_umask = os.umask(test_umask)
+        try:
+            created = tmp_path / name
+            with runner._publication(str(created), "ok\n"):
+                pass
+            assert stat.S_IMODE(created.stat().st_mode) == 0o600
+        finally:
+            os.umask(old_umask)
+
+    # 5. Aliased GITHUB_OUTPUT and GITHUB_STEP_SUMMARY fail closed without writing success.
+    aliased = tmp_path / "aliased_file"
+    aliased.write_bytes(b"")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(aliased))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(aliased))
+    rc_alias, rep_alias = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    captured_alias = capsys.readouterr()
+    assert rc_alias == 3
+    assert rep_alias["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
+    assert "INTEGRITY_OK_UNSIGNED" not in captured_alias.out
+
+
+def test_open_publication_fd_windows_nofollow_fallback_rejects_symlinks(tmp_path, monkeypatch):
+    runner = _load_runner()
+    target = tmp_path / "regular.txt"
+    target.write_bytes(b"keep\n")
+    link = tmp_path / "sym.txt"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+
+    # Simulate platforms without os.O_NOFOLLOW (e.g. Windows) to verify lstat fallback.
+    monkeypatch.delattr(runner.os, "O_NOFOLLOW", raising=False)
+    with pytest.raises(OSError, match="symlink"):
+        runner._open_publication_fd(str(link), 0)
+    assert target.read_bytes() == b"keep\n"
+
+
+def test_step_summary_enforces_utf8_byte_budget_and_existing_content(tmp_path, monkeypatch, capsys):
+    import quorumproof_verify.cli as qp_cli
+
+    runner = _load_runner()
+
+    def _make_check(i: int, *, passed: bool = True) -> dict[str, Any]:
+        return {
+            "check_id": f"CHK-{i:05d}",
+            "category": "order-to-invoice",
+            "invoice_or_order": f"SO-{100000 + i}",
+            "expected_cents": 10000,
+            "actual_cents": 10000 if passed else 10100,
+            "delta_cents": 0 if passed else 100,
+            "passed": passed,
+        }
+
+    # 1. Large valid ledger (>1 MiB raw) fits within 1 MiB and explicitly reports omitted entries.
+    total = 20000
+    large_checks = [_make_check(i, passed=(i < total - 2)) for i in range(total)]
+
+    class _LargeSnap:
+        evidence = {"llm_calls_in_verdict_path": 0, "checks": large_checks}
+
+        @staticmethod
+        def to_cli_result() -> dict[str, Any]:
+            return {
+                "verdict": "HOLD_REGRESSION_DETECTED",
+                "bundle_verdict": "HOLD_REGRESSION_DETECTED",
+                "signature_verified": True,
+                "manifest_sha256": "a" * 64,
+                "chain_head_sha256": "b" * 64,
+                "total_checks": total,
+                "matched_count": total - 2,
+                "drift_count": 2,
+                "llm_calls_in_verdict_path": 0,
+            }
+
+    monkeypatch.setattr(qp_cli, "verify_bundle_snapshot", lambda *a, **kw: _LargeSnap())
+    out_large = tmp_path / "large.out"
+    sum_large = tmp_path / "large.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_large))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_large))
+
+    rc, rep = runner.run_verification(
+        FIXTURES / "pass_bundle", pubkey=FIXTURES / "demo-pub.pem", fail_on_hold=False
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert rep["verdict"] == "HOLD_REGRESSION_DETECTED"
+    sum_bytes = sum_large.read_bytes()
+    assert len(sum_bytes) <= runner.MAX_STEP_SUMMARY_BYTES
+    sum_text = sum_bytes.decode("utf-8")
+    assert "HOLD_REGRESSION_DETECTED" in sum_text
+    assert "Omitted " in sum_text
+    assert f"of {total} verified check ledger entries (2 HOLD)" in sum_text
+
+    # 2. Existing summary content (without trailing newline) reduces remaining budget cleanly.
+    prefix_len = runner.MAX_STEP_SUMMARY_BYTES - 3072
+    sum_existing = tmp_path / "existing.md"
+    sum_existing.write_bytes(b"p" * prefix_len)
+    out_existing = tmp_path / "existing.out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_existing))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_existing))
+
+    rc_ex, rep_ex = runner.run_verification(
+        FIXTURES / "pass_bundle", pubkey=FIXTURES / "demo-pub.pem", fail_on_hold=False
+    )
+    capsys.readouterr()
+    assert rc_ex == 0
+    assert rep_ex["verdict"] == "HOLD_REGRESSION_DETECTED"
+    ex_bytes = sum_existing.read_bytes()
+    assert len(ex_bytes) <= runner.MAX_STEP_SUMMARY_BYTES
+    assert ex_bytes[:prefix_len] == b"p" * prefix_len
+    assert ex_bytes[prefix_len:prefix_len + 1] == b"\n"
+    assert "Omitted " in ex_bytes[prefix_len:].decode("utf-8")
+
+    # 3. Nearly-full existing summary fails closed without exceeding the 1 MiB limit.
+    full_len = runner.MAX_STEP_SUMMARY_BYTES - 64
+    sum_full = tmp_path / "nearly_full.md"
+    sum_full.write_bytes(b"z" * full_len)
+    out_full = tmp_path / "nearly_full.out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_full))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(sum_full))
+
+    rc_full, rep_full = runner.run_verification(
+        FIXTURES / "pass_bundle", pubkey=FIXTURES / "demo-pub.pem", fail_on_hold=False
+    )
+    captured_full = capsys.readouterr()
+    assert rc_full == 3
+    assert rep_full["verdict"] == "TAMPER_OR_INVALID"
+    assert rep_full["error"] == "STEP_SUMMARY_WRITE_FAILED"
+    assert json.loads(captured_full.out)["error"] == "STEP_SUMMARY_WRITE_FAILED"
+    assert sum_full.stat().st_size == full_len
+    _assert_unique_output(out_full.read_bytes().decode("utf-8"), "verdict", "TAMPER_OR_INVALID")
+    _assert_unique_output(out_full.read_bytes().decode("utf-8"), "exit_code", "3")
+
+    # 4. Multi-byte UTF-8 budget accounting and validation of omitted check entries.
+    multibyte_checks = [_make_check(i) for i in range(40)]
+    rendered_mb = runner._render_step_summary(
+        bundle_dir=Path("bundle"),
+        verdict="TAMPER_OR_INVALID",
+        bundle_sha256="a" * 64,
+        chain_head_sha256="b" * 64,
+        matched_count=40,
+        drift_count=0,
+        signature_verified=True,
+        action_exit_code=3,
+        verifier_exit_code=3,
+        llm_calls_in_verdict_path=0,
+        error_code="SAMPLE_ERR",
+        error_message="日本語テスト" * 20,
+        checks=multibyte_checks,
+        max_bytes=1600,
+    )
+    assert len(rendered_mb.encode("utf-8")) <= 1600
+    assert "Omitted " in rendered_mb
+
+    # 4b. Budget allowing header + omission notice (0 ledger rows) drops empty table header cleanly.
+    rendered_zero_rows = runner._render_step_summary(
+        bundle_dir=Path("bundle"),
+        verdict="PASS_READY_FOR_RELEASE",
+        bundle_sha256="a" * 64,
+        chain_head_sha256="b" * 64,
+        matched_count=5,
+        drift_count=0,
+        signature_verified=True,
+        action_exit_code=0,
+        verifier_exit_code=0,
+        llm_calls_in_verdict_path=0,
+        error_code="",
+        error_message="",
+        checks=[_make_check(i) for i in range(5)],
+        max_bytes=800,
+    )
+    assert len(rendered_zero_rows.encode("utf-8")) <= 800
+    assert "### Verified Check Ledger" not in rendered_zero_rows
+    assert "Omitted 5 of 5 verified check ledger entries (0 HOLD)" in rendered_zero_rows
+
+    bad_tail = [_make_check(i) for i in range(30)]
+    bad_tail[-1]["delta_cents"] = 999  # inconsistent with actual - expected == 0
+    with pytest.raises(ValueError, match="inconsistent delta_cents"):
+        runner._render_step_summary(
+            bundle_dir=Path("bundle"),
+            verdict="PASS_READY_FOR_RELEASE",
+            bundle_sha256="a" * 64,
+            chain_head_sha256="b" * 64,
+            matched_count=30,
+            drift_count=0,
+            signature_verified=True,
+            action_exit_code=0,
+            verifier_exit_code=0,
+            llm_calls_in_verdict_path=0,
+            error_code="",
+            error_message="",
+            checks=bad_tail,
+            max_bytes=1200,
+        )

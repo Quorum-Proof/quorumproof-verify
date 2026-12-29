@@ -26,11 +26,13 @@ Fail-closed invariants:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
+import http.client
 import json
-import lzma
 import os
 import re
+import stat
 import tempfile
 import urllib.error
 import urllib.parse
@@ -48,6 +50,11 @@ ALLOWED_VANTA_HOSTS = frozenset({"api.vanta.com"})
 TOKEN_ENDPOINT_PATH = "/oauth/token"
 API_BASE_PATH = "/v1"
 MAX_QPB_ARCHIVE_BYTES = 32 * 1024 * 1024
+MAX_QPB_ARCHIVE_MEMBERS = 1024
+MAX_QPB_ARCHIVE_PATH_DEPTH = 16
+ALLOWED_QPB_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+MAX_VANTA_RESPONSE_BYTES = 1024 * 1024
+MAX_VANTA_TOKEN_CHARS = 16384
 CONTROL_FRAMEWORKS = ["PCAOB-AS-2201", "SOX-404-ITGC", "SOC2-CC8.1"]
 CONTROL_IDS = [
     "PCAOB-AS-2201.50-REPERFORMANCE",
@@ -64,6 +71,7 @@ SUPPORTED_BUNDLE_VERDICTS = frozenset(
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 RESOURCE_ID_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 DIAGNOSTIC_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+BEARER_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._~+/-]+=*\Z")
 
 
 class BundleVerificationError(RuntimeError):
@@ -252,125 +260,220 @@ def _validate_verifier_payload(parsed: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
-    from quorumproof_verify.crypto import fold_relpath
+    from quorumproof_verify import crypto as qp_crypto
 
-    if not archive_path.is_file() or archive_path.is_symlink():
-        raise BundleVerificationError(
-            "ARCHIVE_UNSAFE", f"Archive {archive_path} must be a regular file"
-        )
     try:
-        archive_size = archive_path.stat().st_size
+        archive_fd = qp_crypto._open_path(archive_path, directory=False)
+    except qp_crypto.CliError as exc:
+        raise BundleVerificationError(exc.code, str(exc), exit_code=3) from exc
     except OSError as exc:
+        if exc.errno in (
+            errno.ELOOP,
+            errno.EISDIR,
+            getattr(errno, "EMLINK", -1),
+            getattr(errno, "EFTYPE", -1),
+        ):
+            raise BundleVerificationError(
+                "ARCHIVE_UNSAFE", f"Archive {archive_path} must be a regular file"
+            ) from exc
         raise BundleVerificationError(
             "ARCHIVE_UNREADABLE", f"Cannot inspect archive {archive_path}: {exc}"
         ) from exc
-    if archive_size > MAX_QPB_ARCHIVE_BYTES:
-        raise BundleVerificationError(
-            "ARCHIVE_TOO_LARGE", "Archive exceeds 32 MiB safety limit"
-        )
 
+    archive_stream = None
     try:
-        zf = zipfile.ZipFile(archive_path, "r")
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        NotImplementedError,
-        UnicodeDecodeError,
-        OSError,
-    ) as exc:
-        raise BundleVerificationError(
-            "ARCHIVE_INVALID", f"Invalid .qpb zip archive: {exc}"
-        ) from exc
+        try:
+            archive_stat = os.fstat(archive_fd)
+        except OSError as exc:
+            raise BundleVerificationError(
+                "ARCHIVE_UNREADABLE", f"Cannot inspect archive {archive_path}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(archive_stat.st_mode):
+            raise BundleVerificationError(
+                "ARCHIVE_UNSAFE", f"Archive {archive_path} must be a regular file"
+            )
+        if archive_stat.st_size > MAX_QPB_ARCHIVE_BYTES:
+            raise BundleVerificationError(
+                "ARCHIVE_TOO_LARGE", "Archive exceeds 32 MiB safety limit"
+            )
+        try:
+            archive_stream = os.fdopen(archive_fd, "rb")
+        except OSError as exc:
+            raise BundleVerificationError(
+                "ARCHIVE_UNREADABLE", f"Cannot open archive {archive_path}: {exc}"
+            ) from exc
+    finally:
+        if archive_stream is None:
+            os.close(archive_fd)
 
-    total_uncompressed = 0
-    seen_targets: set[str] = set()
-    seen_folded: set[str] = set()
     dest_resolved = dest_dir.resolve()
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
 
-    try:
-        with zf:
-            for info in zf.infolist():
-                name = info.filename
-                if not name or name.endswith("/"):
-                    continue
-                if (
-                    name.startswith("/")
-                    or "\\" in name
-                    or "\x00" in name
-                    or any(part in ("", ".", "..") for part in name.split("/"))
-                ):
+    with archive_stream:
+        try:
+            zf = zipfile.ZipFile(archive_stream, "r")
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            NotImplementedError,
+            UnicodeDecodeError,
+            OSError,
+        ) as exc:
+            raise BundleVerificationError(
+                "ARCHIVE_INVALID", f"Invalid .qpb zip archive: {exc}"
+            ) from exc
+
+        try:
+            with zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_QPB_ARCHIVE_MEMBERS:
                     raise BundleVerificationError(
-                        "ARCHIVE_PATH_UNSAFE", f"Unsafe member path {name!r}"
-                    )
-                mode = (info.external_attr >> 16) & 0o170000
-                if mode == 0o120000:
-                    raise BundleVerificationError(
-                        "ARCHIVE_SYMLINK_DISALLOWED",
-                        f"Symlink member disallowed: {name!r}",
-                    )
-                if mode not in (0, 0o100000):
-                    raise BundleVerificationError(
-                        "ARCHIVE_UNSAFE_FILE_TYPE",
-                        f"Non-regular archive member disallowed: {name!r}",
-                    )
-                if (
-                    info.file_size > MAX_QPB_ARCHIVE_BYTES
-                    or total_uncompressed + info.file_size > MAX_QPB_ARCHIVE_BYTES
-                ):
-                    raise BundleVerificationError(
-                        "ARCHIVE_UNCOMPRESSED_TOO_LARGE",
-                        "Uncompressed archive exceeds limit",
+                        "ARCHIVE_TOO_MANY_MEMBERS",
+                        f"Archive exceeds {MAX_QPB_ARCHIVE_MEMBERS} member limit",
                     )
 
-                normalized_rel = "/".join(name.split("/"))
-                folded_rel = fold_relpath(normalized_rel)
-                if normalized_rel in seen_targets or folded_rel in seen_folded:
-                    raise BundleVerificationError(
-                        "ARCHIVE_DUPLICATE_MEMBER",
-                        f"Duplicate or colliding archive member disallowed: {name!r}",
-                    )
-                seen_targets.add(normalized_rel)
-                seen_folded.add(folded_rel)
+                planned_files: list[tuple[zipfile.ZipInfo, Path]] = []
+                seen_targets: set[str] = set()
+                seen_folded: set[str] = set()
+                seen_dir_folded: set[str] = set()
+                declared_uncompressed = 0
 
-                target = (dest_resolved / normalized_rel).resolve()
-                if dest_resolved not in target.parents:
-                    raise BundleVerificationError(
-                        "ARCHIVE_PATH_ESCAPE", f"Member escapes root: {name!r}"
-                    )
-                target.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    fd = os.open(target, open_flags, 0o600)
-                except FileExistsError as exc:
-                    raise BundleVerificationError(
-                        "ARCHIVE_DUPLICATE_MEMBER",
-                        f"Filesystem destination collision for archive member: {name!r}",
-                    ) from exc
-                with os.fdopen(fd, "wb") as dst, zf.open(info, "r") as src:
-                    while chunk := src.read(65536):
-                        total_uncompressed += len(chunk)
-                        if total_uncompressed > MAX_QPB_ARCHIVE_BYTES:
+                for info in infos:
+                    orig_name = info.orig_filename
+                    if (
+                        not isinstance(orig_name, str)
+                        or not orig_name
+                        or "\x00" in orig_name
+                        or orig_name != info.filename
+                        or orig_name.startswith("/")
+                        or "\\" in orig_name
+                    ):
+                        raise BundleVerificationError(
+                            "ARCHIVE_PATH_UNSAFE", f"Unsafe member path {orig_name!r}"
+                        )
+                    is_dir = orig_name.endswith("/")
+                    rel = orig_name[:-1] if is_dir else orig_name
+                    parts = rel.split("/")
+                    if not rel or any(part in ("", ".", "..") for part in parts):
+                        raise BundleVerificationError(
+                            "ARCHIVE_PATH_UNSAFE", f"Unsafe member path {orig_name!r}"
+                        )
+                    if len(parts) > MAX_QPB_ARCHIVE_PATH_DEPTH:
+                        raise BundleVerificationError(
+                            "ARCHIVE_PATH_TOO_DEEP",
+                            (
+                                f"Archive member path depth exceeds "
+                                f"{MAX_QPB_ARCHIVE_PATH_DEPTH}: {orig_name!r}"
+                            ),
+                        )
+
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        raise BundleVerificationError(
+                            "ARCHIVE_SYMLINK_DISALLOWED",
+                            f"Symlink member disallowed: {orig_name!r}",
+                        )
+                    if info.compress_type not in ALLOWED_QPB_COMPRESS_TYPES:
+                        raise BundleVerificationError(
+                            "ARCHIVE_UNSUPPORTED_COMPRESSION",
+                            f"Unsupported ZIP compression method {info.compress_type} for {orig_name!r}",
+                        )
+                    if is_dir:
+                        if mode not in (0, 0o040000) or info.file_size != 0:
                             raise BundleVerificationError(
-                                "ARCHIVE_UNCOMPRESSED_TOO_LARGE",
-                                "Uncompressed archive exceeds limit",
+                                "ARCHIVE_UNSAFE_FILE_TYPE",
+                                f"Non-regular archive member disallowed: {orig_name!r}",
                             )
-                        dst.write(chunk)
-    except BundleVerificationError:
-        raise
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        zlib.error,
-        lzma.LZMAError,
-        EOFError,
-        RuntimeError,
-        UnicodeDecodeError,
-        NotImplementedError,
-        OSError,
-    ) as exc:
-        raise BundleVerificationError(
-            "ARCHIVE_CORRUPTED", f"Corrupted or unreadable .qpb archive member: {exc}"
-        ) from exc
+                        dir_target = (dest_resolved / rel).resolve()
+                        if dest_resolved not in dir_target.parents:
+                            raise BundleVerificationError(
+                                "ARCHIVE_PATH_ESCAPE", f"Member escapes root: {orig_name!r}"
+                            )
+                        seen_dir_folded.add(qp_crypto.fold_relpath("/".join(parts)))
+                        continue
+                    if mode not in (0, 0o100000):
+                        raise BundleVerificationError(
+                            "ARCHIVE_UNSAFE_FILE_TYPE",
+                            f"Non-regular archive member disallowed: {orig_name!r}",
+                        )
+                    if (
+                        info.file_size < 0
+                        or info.file_size > MAX_QPB_ARCHIVE_BYTES
+                        or declared_uncompressed + info.file_size > MAX_QPB_ARCHIVE_BYTES
+                    ):
+                        raise BundleVerificationError(
+                            "ARCHIVE_UNCOMPRESSED_TOO_LARGE",
+                            "Uncompressed archive exceeds limit",
+                        )
+                    declared_uncompressed += info.file_size
+
+                    normalized_rel = "/".join(parts)
+                    folded_rel = qp_crypto.fold_relpath(normalized_rel)
+                    if normalized_rel in seen_targets or folded_rel in seen_folded:
+                        raise BundleVerificationError(
+                            "ARCHIVE_DUPLICATE_MEMBER",
+                            f"Duplicate or colliding archive member disallowed: {orig_name!r}",
+                        )
+                    seen_targets.add(normalized_rel)
+                    seen_folded.add(folded_rel)
+                    for depth_idx in range(1, len(parts)):
+                        seen_dir_folded.add(
+                            qp_crypto.fold_relpath("/".join(parts[:depth_idx]))
+                        )
+
+                    target = (dest_resolved / normalized_rel).resolve()
+                    if dest_resolved not in target.parents:
+                        raise BundleVerificationError(
+                            "ARCHIVE_PATH_ESCAPE", f"Member escapes root: {orig_name!r}"
+                        )
+                    planned_files.append((info, target))
+
+                if seen_folded & seen_dir_folded:
+                    raise BundleVerificationError(
+                        "ARCHIVE_DUPLICATE_MEMBER",
+                        "Archive member collides with directory path",
+                    )
+
+                total_uncompressed = 0
+                for info, target in planned_files:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        fd = os.open(target, open_flags, 0o600)
+                    except FileExistsError as exc:
+                        raise BundleVerificationError(
+                            "ARCHIVE_DUPLICATE_MEMBER",
+                            f"Filesystem destination collision for archive member: {info.orig_filename!r}",
+                        ) from exc
+                    with os.fdopen(fd, "wb") as dst, zf.open(info, "r") as src:
+                        while chunk := src.read(65536):
+                            total_uncompressed += len(chunk)
+                            if total_uncompressed > MAX_QPB_ARCHIVE_BYTES:
+                                raise BundleVerificationError(
+                                    "ARCHIVE_UNCOMPRESSED_TOO_LARGE",
+                                    "Uncompressed archive exceeds limit",
+                                )
+                            dst.write(chunk)
+        except BundleVerificationError:
+            raise
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            UnicodeDecodeError,
+            NotImplementedError,
+            OSError,
+        ) as exc:
+            raise BundleVerificationError(
+                "ARCHIVE_CORRUPTED", f"Corrupted or unreadable .qpb archive member: {exc}"
+            ) from exc
 
     if (dest_resolved / "MANIFEST.sha256").is_file():
         return dest_resolved
@@ -889,9 +992,10 @@ def build_vanta_custom_resource_payload(
         manifest_sha256=verified.manifest_sha256,
         chain_head_sha256=verified.chain_head_sha256,
     )
+    gate_status = "APPROVED" if release_approved else "NOT_APPROVED"
     display_name = (
         f"QuorumProof Release Gate ({verified.scenario} @ {resolved_release_ref[:16]}) "
-        f"[{verified.verdict}]"
+        f"[{gate_status}]"
     )
 
     resource = {
@@ -1030,6 +1134,46 @@ def _build_restricted_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
+def _validate_bearer_token(access_token: Any) -> str:
+    if (
+        not isinstance(access_token, str)
+        or not access_token
+        or len(access_token) > MAX_VANTA_TOKEN_CHARS
+        or not BEARER_TOKEN_RE.fullmatch(access_token)
+    ):
+        raise VantaTransportError("Invalid Vanta bearer access token syntax")
+    return access_token
+
+
+def _read_bounded_response(resp: Any, limit: int, endpoint_label: str) -> bytes:
+    headers = getattr(resp, "headers", None)
+    if headers is None and hasattr(resp, "info"):
+        headers = resp.info()
+    if headers is not None and hasattr(headers, "get"):
+        raw_len = headers.get("Content-Length")
+        if isinstance(raw_len, str):
+            stripped_len = raw_len.strip()
+            if stripped_len.isascii() and stripped_len.isdigit() and int(stripped_len) > limit:
+                raise VantaTransportError(
+                    f"Response from {endpoint_label} exceeded {limit} byte limit"
+                )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise VantaTransportError(f"Invalid response payload from {endpoint_label}")
+        total += len(chunk)
+        if total > limit:
+            raise VantaTransportError(
+                f"Response from {endpoint_label} exceeded {limit} byte limit"
+            )
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
+
+
 def _default_urlopen_transport(
     req: urllib.request.Request, timeout: float
 ) -> tuple[int, bytes]:
@@ -1057,7 +1201,9 @@ def _default_urlopen_transport(
                 raise VantaTransportError(
                     f"Rejected unexpected HTTP {status} redirect from {endpoint_label}"
                 )
-            return status, resp.read()
+            return status, _read_bounded_response(
+                resp, MAX_VANTA_RESPONSE_BYTES, endpoint_label
+            )
     except VantaTransportError:
         raise
     except urllib.error.HTTPError as exc:
@@ -1072,6 +1218,10 @@ def _default_urlopen_transport(
         raise VantaTransportError(
             f"Network error contacting {endpoint_label}"
         ) from exc
+    except (OSError, http.client.HTTPException):
+        raise VantaTransportError(
+            f"Transport error contacting {endpoint_label}"
+        ) from None
 
 
 def fetch_vanta_access_token(
@@ -1114,12 +1264,17 @@ def fetch_vanta_access_token(
         raise VantaTransportError(
             f"HTTP {status} from {_sanitize_endpoint_for_log(validated_token_url)}"
         )
+    if len(raw) > MAX_VANTA_RESPONSE_BYTES:
+        raise VantaTransportError(
+            f"Response from {_sanitize_endpoint_for_log(validated_token_url)} exceeded {MAX_VANTA_RESPONSE_BYTES} byte limit"
+        )
     try:
         token_obj = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         raise VantaTransportError("Token endpoint returned non-JSON response") from exc
     if not isinstance(token_obj, dict) or not isinstance(token_obj.get("access_token"), str) or not token_obj["access_token"]:
         raise VantaTransportError("Token response missing access_token")
+    _validate_bearer_token(token_obj["access_token"])
     return token_obj
 
 
@@ -1133,6 +1288,7 @@ def push_vanta_custom_resources(
     transport: HttpTransport = _default_urlopen_transport,
 ) -> dict[str, Any]:
     """Sync verified QuorumProof Custom Resources to Vanta Private Integration API."""
+    validated_token = _validate_bearer_token(access_token)
     _, _, url = resolve_vanta_endpoints(
         token_url=DEFAULT_TOKEN_URL,
         api_base=api_base,
@@ -1144,7 +1300,7 @@ def push_vanta_custom_resources(
         data=body,
         method="PUT",
         headers={
-            "Authorization": f"Bearer {access_token}",
+            "Authorization": f"Bearer {validated_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "quorumproof-vanta-private-adapter/1.0",
@@ -1154,6 +1310,10 @@ def push_vanta_custom_resources(
     if status < 200 or status >= 300:
         raise VantaTransportError(
             f"HTTP {status} from {_sanitize_endpoint_for_log(url)}"
+        )
+    if len(raw) > MAX_VANTA_RESPONSE_BYTES:
+        raise VantaTransportError(
+            f"Response from {_sanitize_endpoint_for_log(url)} exceeded {MAX_VANTA_RESPONSE_BYTES} byte limit"
         )
     try:
         parsed_resp = json.loads(raw.decode("utf-8")) if raw.strip() else {}

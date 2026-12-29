@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
+import lzma
 import os
 import shutil
 import struct
@@ -660,13 +662,47 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertEqual(ctx_build.exception.code, "VERIFIER_OUTPUT_INVALID")
 
     def test_nonzero_net_or_absolute_delta_blocks_compliance(self) -> None:
-        for net, absolute in ((1, 0), (-1, 1), (0, 2), (True, 0), (0, False)):
+        for net, absolute in ((1, 0), (-1, 1), (0, 2), (True, 0), (False, 0), (0, True), (0, False)):
             with self.subTest(net=net, absolute=absolute):
                 summary = _make_signed_summary(net_delta_cents=net, abs_delta_cents=absolute)
                 payload = adapter.build_vanta_custom_resource_payload(summary)
-                props = payload["resources"][0]["customProperties"]
+                resource = payload["resources"][0]
+                props = resource["customProperties"]
                 self.assertIs(props["releaseApproved"], False)
+                self.assertIn("[NOT_APPROVED]", resource["displayName"])
+                self.assertNotIn("PASS_READY_FOR_RELEASE", resource["displayName"])
                 self.assert_unassessed(props)
+
+    def test_display_name_reflects_release_approval_while_preserving_verdict(self) -> None:
+        approved_payload = adapter.build_vanta_custom_resource_payload(_make_signed_summary())
+        approved_res = approved_payload["resources"][0]
+        self.assertIs(approved_res["customProperties"]["releaseApproved"], True)
+        self.assertEqual(approved_res["customProperties"]["verdict"], "PASS_READY_FOR_RELEASE")
+        self.assertTrue(approved_res["displayName"].endswith("[APPROVED]"))
+
+        denied_pass_summary = _make_signed_summary(llm_calls_in_verdict_path=1)
+        denied_payload = adapter.build_vanta_custom_resource_payload(denied_pass_summary)
+        denied_res = denied_payload["resources"][0]
+        self.assertIs(denied_res["customProperties"]["releaseApproved"], False)
+        self.assertEqual(denied_res["customProperties"]["verdict"], "PASS_READY_FOR_RELEASE")
+        self.assertTrue(denied_res["displayName"].endswith("[NOT_APPROVED]"))
+        self.assertNotIn("PASS_READY_FOR_RELEASE", denied_res["displayName"])
+
+        for verdict, bundle_verdict, sig_ok in (
+            ("HOLD_REGRESSION_DETECTED", "HOLD_REGRESSION_DETECTED", True),
+            ("INTEGRITY_OK_UNSIGNED", "PASS_READY_FOR_RELEASE", False),
+        ):
+            with self.subTest(verdict=verdict):
+                res = adapter.build_vanta_custom_resource_payload(
+                    _make_signed_summary(
+                        verdict=verdict,
+                        bundle_verdict=bundle_verdict,
+                        signature_verified=sig_ok,
+                    )
+                )["resources"][0]
+                self.assertIs(res["customProperties"]["releaseApproved"], False)
+                self.assertEqual(res["customProperties"]["verdict"], verdict)
+                self.assertTrue(res["displayName"].endswith("[NOT_APPROVED]"))
 
     def test_invalid_arithmetic_rejected_before_approval(self) -> None:
         import quorumproof_verify.cli as qp_cli
@@ -972,11 +1008,13 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 "chain_head_sha256": summary.chain_head_sha256,
                 "environment": "staging",
             },
-            "rel-a-prod": {
+        }
+        prod_release_map = {
+            "rel-a": {
                 "manifest_sha256": summary.manifest_sha256,
                 "chain_head_sha256": summary.chain_head_sha256,
                 "environment": "production-release-gate",
-            },
+            }
         }
         p1 = adapter.build_vanta_custom_resource_payload(
             summary,
@@ -998,9 +1036,9 @@ class TestVantaQpbAdapter(unittest.TestCase):
         )
         p_diff_env = adapter.build_vanta_custom_resource_payload(
             summary,
-            release_ref="rel-a-prod",
+            release_ref="rel-a",
             environment="production-release-gate",
-            trusted_release_map=release_map,
+            trusted_release_map=prod_release_map,
         )
 
         id1 = p1["resources"][0]["uniqueId"]
@@ -1016,7 +1054,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         identity = dict(scenario=summary.scenario, release_ref="rel-a", environment="staging",
                         manifest_sha256=summary.manifest_sha256, chain_head_sha256=summary.chain_head_sha256)
         self.assertEqual(id1, adapter._derive_resource_unique_id(**identity))
-        for field in ("scenario", "manifest_sha256", "chain_head_sha256"):
+        for field in ("scenario", "release_ref", "environment", "manifest_sha256", "chain_head_sha256"):
             changed = {**identity, field: identity[field][:-1] + "9"}
             self.assertNotEqual(id1, adapter._derive_resource_unique_id(**changed))
 
@@ -1040,22 +1078,6 @@ class TestVantaQpbAdapter(unittest.TestCase):
             trusted_release_map=alt_map,
         )
         self.assertNotEqual(id1, p_alt["resources"][0]["uniqueId"])
-
-        # Same release_ref mapped across two distinct environments produces distinct IDs
-        env_map_prod = {
-            "rel-a": {
-                "manifest_sha256": summary.manifest_sha256,
-                "chain_head_sha256": summary.chain_head_sha256,
-                "environment": "production-release-gate",
-            }
-        }
-        p_same_ref_diff_env = adapter.build_vanta_custom_resource_payload(
-            summary,
-            release_ref="rel-a",
-            environment="production-release-gate",
-            trusted_release_map=env_map_prod,
-        )
-        self.assertNotEqual(id1, p_same_ref_diff_env["resources"][0]["uniqueId"])
 
     def test_custom_resource_schema_recommended_gates_reject_conflicting_and_unscoped_records(
         self,
@@ -1101,6 +1123,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 {"failedRecordIds": ""},
                 {"netDeltaCents": 1},
                 {"netDeltaCents": -1},
+                {"netDeltaCents": False},
                 {"absDeltaCents": 2},
                 {"absDeltaCents": False},
                 {"totalChecks": 0, "matchedChecks": 0},
@@ -1154,7 +1177,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
                     f"{test_def['name']} unexpectedly passed with missing binding {bad_meta!r}",
                 )
 
-    def test_zip_format_and_lzma_errors_are_structured(self) -> None:
+    def test_zip_format_and_unsupported_compression_methods_are_rejected_pre_open(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "unsupported.qpb"
             with zipfile.ZipFile(archive, "w") as zf:
@@ -1169,18 +1192,264 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 adapter.verify_bundle_offline(archive, pubkey_path=None, require_signature=False)
             self.assertEqual((invalid.exception.code, invalid.exception.exit_code), ("ARCHIVE_INVALID", 3))
 
+            # Disallowed compression methods (LZMA, BZIP2, ZSTANDARD when available) are rejected
+            # in preflight before ZipFile.open invokes any decoder or creates files.
+            disallowed = [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2]
+            if hasattr(zipfile, "ZIP_ZSTANDARD"):
+                disallowed.append(zipfile.ZIP_ZSTANDARD)
+            for method in disallowed:
+                with self.subTest(compress_type=method):
+                    dest = Path(tmp) / f"dest_{method}"
+                    dest.mkdir()
+                    with zipfile.ZipFile(archive, "w", compression=method) as zf:
+                        zf.writestr("MANIFEST.sha256", "sample")
+                    with mock.patch.object(
+                        zipfile.ZipFile,
+                        "open",
+                        side_effect=AssertionError("decoder must not open disallowed method"),
+                    ):
+                        with self.assertRaises(adapter.BundleVerificationError) as rejected:
+                            adapter._safe_extract_qpb_archive(archive, dest)
+                    self.assertEqual(
+                        (rejected.exception.code, rejected.exception.exit_code),
+                        ("ARCHIVE_UNSUPPORTED_COMPRESSION", 3),
+                    )
+                    self.assertEqual(list(dest.iterdir()), [])
+
+            # Corrupted LZMA stream is also blocked before decoder initialization.
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_LZMA) as zf:
                 zf.writestr("MANIFEST.sha256", "sample")
-            # Corrupt the LZMA filter properties without disturbing ZIP headers.
             data = bytearray(archive.read_bytes())
             name_len, extra_len = struct.unpack_from("<HH", data, 26)
             data[30 + name_len + extra_len + 4] = 255
             archive.write_bytes(data)
-            with zipfile.ZipFile(archive) as zf, self.assertRaises(adapter.lzma.LZMAError):
+            with zipfile.ZipFile(archive) as zf, self.assertRaises(lzma.LZMAError):
                 zf.read("MANIFEST.sha256")
-            with self.assertRaises(adapter.BundleVerificationError) as corrupt:
+            with self.assertRaises(adapter.BundleVerificationError) as blocked:
                 adapter.verify_bundle_offline(archive, pubkey_path=None, require_signature=False)
-            self.assertEqual((corrupt.exception.code, corrupt.exception.exit_code), ("ARCHIVE_CORRUPTED", 3))
+            self.assertEqual(
+                (blocked.exception.code, blocked.exception.exit_code),
+                ("ARCHIVE_UNSUPPORTED_COMPRESSION", 3),
+            )
+
+            # ZIP_STORED and ZIP_DEFLATED remain supported.
+            for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                with self.subTest(allowed_compress_type=method):
+                    good_qpb = Path(tmp) / f"good_{method}.qpb"
+                    with zipfile.ZipFile(good_qpb, "w", compression=method) as zf:
+                        for item in self.pass_bundle.iterdir():
+                            if item.is_file():
+                                zf.write(item, arcname=item.name)
+                    verified = adapter.verify_bundle_offline(
+                        good_qpb, pubkey_path=None, require_signature=False
+                    )
+                    self.assertEqual(verified.verdict, "INTEGRITY_OK_UNSIGNED")
+
+    def test_qpb_archive_single_nofollow_open_and_fstat_prevents_toctou(self) -> None:
+        from quorumproof_verify import crypto as qp_crypto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            valid_qpb = tmp_path / "valid.qpb"
+            with zipfile.ZipFile(valid_qpb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in self.pass_bundle.iterdir():
+                    if item.is_file():
+                        zf.write(item, arcname=item.name)
+
+            # 1. Symlink to a valid archive is rejected via no-follow open.
+            link_qpb = tmp_path / "link.qpb"
+            try:
+                link_qpb.symlink_to(valid_qpb)
+            except (OSError, NotImplementedError):
+                link_qpb = None
+            if link_qpb is not None:
+                with self.assertRaises(adapter.BundleVerificationError) as ctx_link:
+                    adapter.verify_bundle_offline(
+                        link_qpb, pubkey_path=None, require_signature=False
+                    )
+                self.assertEqual(
+                    (ctx_link.exception.code, ctx_link.exception.exit_code),
+                    ("ARCHIVE_UNSAFE", 3),
+                )
+
+            # 2. Directory passed directly to extractor is rejected via os.fstat.
+            with self.assertRaises(adapter.BundleVerificationError) as ctx_dir:
+                adapter._safe_extract_qpb_archive(tmp_path, tmp_path / "out_dir")
+            self.assertEqual(ctx_dir.exception.code, "ARCHIVE_UNSAFE")
+
+            # 3. Oversized file is rejected via os.fstat before ZipFile is constructed.
+            with open(valid_qpb, "rb") as probe:
+                real_mode = os.fstat(probe.fileno()).st_mode
+            fake_stat = os.stat_result(
+                (real_mode, 0, 0, 1, 0, 0, adapter.MAX_QPB_ARCHIVE_BYTES + 1, 0, 0, 0)
+            )
+            with (
+                mock.patch.object(os, "fstat", return_value=fake_stat),
+                mock.patch.object(
+                    zipfile,
+                    "ZipFile",
+                    side_effect=AssertionError("ZipFile must not run for oversized archive"),
+                ),
+            ):
+                with self.assertRaises(adapter.BundleVerificationError) as ctx_big:
+                    adapter._safe_extract_qpb_archive(valid_qpb, tmp_path / "out_big")
+            self.assertEqual(ctx_big.exception.code, "ARCHIVE_TOO_LARGE")
+
+            # 4. Concurrent pathname replacement right after no-follow open does not redirect ZipFile.
+            swapped_qpb = tmp_path / "race.qpb"
+            shutil.copy2(valid_qpb, swapped_qpb)
+            evil_qpb = tmp_path / "evil_replacement.qpb"
+            with zipfile.ZipFile(evil_qpb, "w") as zf:
+                zf.writestr("../escape.txt", "tampered")
+
+            real_open_path = qp_crypto._open_path
+            real_zipfile = zipfile.ZipFile
+            opened_fds: list[int] = []
+            zip_targets: list[Any] = []
+
+            def _open_and_swap(path: Path, *, directory: bool) -> int:
+                fd = real_open_path(path, directory=directory)
+                if path == swapped_qpb and not directory:
+                    opened_fds.append(fd)
+                    os.replace(evil_qpb, swapped_qpb)
+                return fd
+
+            def _record_zip(file_arg: Any, *args: Any, **kwargs: Any) -> zipfile.ZipFile:
+                zip_targets.append(file_arg)
+                return real_zipfile(file_arg, *args, **kwargs)
+
+            dest_race = tmp_path / "out_race"
+            dest_race.mkdir()
+            with (
+                mock.patch.object(qp_crypto, "_open_path", side_effect=_open_and_swap),
+                mock.patch.object(zipfile, "ZipFile", side_effect=_record_zip),
+            ):
+                extracted = adapter._safe_extract_qpb_archive(swapped_qpb, dest_race)
+
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(len(zip_targets), 1)
+            self.assertNotIsInstance(zip_targets[0], (str, os.PathLike))
+            self.assertTrue(hasattr(zip_targets[0], "read"))
+            self.assertTrue(zip_targets[0].closed)
+            self.assertTrue((extracted / "MANIFEST.sha256").is_file())
+            self.assertFalse((dest_race / "escape.txt").exists())
+
+    def test_qpb_preflight_enforces_member_count_and_path_depth_before_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Excessive empty member count fails in preflight with zero files extracted.
+            many_qpb = tmp_path / "too_many.qpb"
+            with zipfile.ZipFile(many_qpb, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("MANIFEST.sha256", "valid-first-member")
+                for idx in range(adapter.MAX_QPB_ARCHIVE_MEMBERS):
+                    zf.writestr(f"empty_{idx}.txt", b"")
+            dest_many = tmp_path / "dest_many"
+            dest_many.mkdir()
+            with self.assertRaises(adapter.BundleVerificationError) as ctx_many:
+                adapter._safe_extract_qpb_archive(many_qpb, dest_many)
+            self.assertEqual(
+                (ctx_many.exception.code, ctx_many.exception.exit_code),
+                ("ARCHIVE_TOO_MANY_MEMBERS", 3),
+            )
+            self.assertEqual(list(dest_many.iterdir()), [])
+
+            # 2. Excessive directory depth (file or directory entry) fails before creating dirs/files.
+            deep_parts = [f"d{i}" for i in range(adapter.MAX_QPB_ARCHIVE_PATH_DEPTH)]
+            for label, member_name in (
+                ("deep_file", "/".join(deep_parts + ["leaf.txt"])),
+                ("deep_dir", "/".join(deep_parts + ["leaf"]) + "/"),
+            ):
+                with self.subTest(case=label):
+                    deep_qpb = tmp_path / f"{label}.qpb"
+                    with zipfile.ZipFile(deep_qpb, "w") as zf:
+                        zf.writestr("MANIFEST.sha256", "valid-first-member")
+                        zf.writestr(member_name, b"")
+                    dest_deep = tmp_path / f"dest_{label}"
+                    dest_deep.mkdir()
+                    with self.assertRaises(adapter.BundleVerificationError) as ctx_deep:
+                        adapter._safe_extract_qpb_archive(deep_qpb, dest_deep)
+                    self.assertEqual(
+                        (ctx_deep.exception.code, ctx_deep.exception.exit_code),
+                        ("ARCHIVE_PATH_TOO_DEEP", 3),
+                    )
+                    self.assertEqual(list(dest_deep.iterdir()), [])
+
+            # 3. Legitimate archive with a wrapper directory entry extracts cleanly.
+            wrapped_qpb = tmp_path / "wrapped.qpb"
+            with zipfile.ZipFile(wrapped_qpb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("bundle/", b"")
+                for item in self.pass_bundle.iterdir():
+                    if item.is_file():
+                        zf.write(item, arcname=f"bundle/{item.name}")
+            verified = adapter.verify_bundle_offline(
+                wrapped_qpb, pubkey_path=None, require_signature=False
+            )
+            self.assertEqual(verified.verdict, "INTEGRITY_OK_UNSIGNED")
+
+    def test_qpb_rejects_embedded_nul_and_filename_normalization_in_orig_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def _make_nul_zip(placeholder_name: str, marker: bytes) -> Path:
+                path = tmp_path / f"nul_{abs(hash(placeholder_name))}.qpb"
+                with zipfile.ZipFile(path, "w") as zf:
+                    zf.writestr(placeholder_name, "payload")
+                raw = path.read_bytes().replace(
+                    placeholder_name.encode("utf-8"),
+                    placeholder_name.encode("utf-8").replace(marker, b"\x00"),
+                )
+                path.write_bytes(raw)
+                return path
+
+            # Embedded NUL in file name, directory-prefixed name, and leading-NUL name.
+            for placeholder, expected_truncated in (
+                ("MANIFEST.sha256!evil", "MANIFEST.sha256"),
+                ("subdir/!evil", "subdir/"),
+                ("!hidden", ""),
+            ):
+                with self.subTest(placeholder=placeholder):
+                    nul_qpb = _make_nul_zip(placeholder, b"!")
+                    with zipfile.ZipFile(nul_qpb, "r") as zf:
+                        info = zf.infolist()[0]
+                        self.assertEqual(info.filename, expected_truncated)
+                        self.assertIn("\x00", info.orig_filename)
+                    dest = tmp_path / f"dest_{abs(hash(placeholder))}"
+                    dest.mkdir()
+                    with self.assertRaises(adapter.BundleVerificationError) as ctx:
+                        adapter._safe_extract_qpb_archive(nul_qpb, dest)
+                    self.assertEqual(
+                        (ctx.exception.code, ctx.exception.exit_code),
+                        ("ARCHIVE_PATH_UNSAFE", 3),
+                    )
+                    self.assertEqual(list(dest.iterdir()), [])
+
+            # Unexpected filename normalization (e.g. Windows backslash -> slash) is rejected.
+            norm_qpb = tmp_path / "norm.qpb"
+            with zipfile.ZipFile(norm_qpb, "w") as zf:
+                zf.writestr("sub/MANIFEST.sha256", "payload")
+            fake_info = zipfile.ZipInfo("sub/MANIFEST.sha256")
+            fake_info.orig_filename = "sub\\MANIFEST.sha256"
+            fake_info.filename = "sub/MANIFEST.sha256"
+            dest_norm = tmp_path / "dest_norm"
+            dest_norm.mkdir()
+            with mock.patch.object(zipfile.ZipFile, "infolist", return_value=[fake_info]):
+                with self.assertRaises(adapter.BundleVerificationError) as ctx_norm:
+                    adapter._safe_extract_qpb_archive(norm_qpb, dest_norm)
+            self.assertEqual(ctx_norm.exception.code, "ARCHIVE_PATH_UNSAFE")
+            self.assertEqual(list(dest_norm.iterdir()), [])
+
+            # Unsafe directory entries (traversal / absolute) are rejected before skipping.
+            for bad_dir in ("../escape/", "/abs/"):
+                with self.subTest(bad_dir=bad_dir):
+                    bad_dir_qpb = tmp_path / f"dir_{abs(hash(bad_dir))}.qpb"
+                    with zipfile.ZipFile(bad_dir_qpb, "w") as zf:
+                        zf.writestr(bad_dir, b"")
+                    with self.assertRaises(adapter.BundleVerificationError) as ctx_dir:
+                        adapter.verify_bundle_offline(
+                            bad_dir_qpb, pubkey_path=None, require_signature=False
+                        )
+                    self.assertEqual(ctx_dir.exception.code, "ARCHIVE_PATH_UNSAFE")
 
     def test_qpb_zip_slip_duplicate_members_and_corrupted_member_handled(self) -> None:
         # Regression tests (Findings 12 & 13)
@@ -1617,3 +1886,241 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertIs(
             sent_body["resources"][0]["customProperties"]["releaseApproved"], True
         )
+
+    def test_bearer_token_validation_rejects_malformed_tokens_without_leaking_secret(
+        self,
+    ) -> None:
+        secret_marker = "sampleV"
+        malformed_tokens: tuple[Any, ...] = (
+            f"{secret_marker}\n",
+            f"{secret_marker}\r\nX-Injected: 1",
+            f"{secret_marker} extra",
+            f" {secret_marker}",
+            f"{secret_marker}\t",
+            f"{secret_marker}\x00",
+            f"{secret_marker}=mid",
+            f"{secret_marker}\u00e9",
+            "=",
+            "",
+            None,
+            f"{secret_marker}" + "a" * adapter.MAX_VANTA_TOKEN_CHARS,
+        )
+
+        def _forbid_transport(req: Any, timeout: float) -> tuple[int, bytes]:
+            raise AssertionError(f"Transport must not be called for malformed token: {req.full_url}")
+
+        for bad_token in malformed_tokens:
+            with self.subTest(phase="push", bad_token=repr(bad_token)[:40]):
+                with self.assertRaises(adapter.VantaTransportError) as ctx:
+                    adapter.push_vanta_custom_resources(
+                        access_token=bad_token,
+                        custom_resource_id="cr-sox-404",
+                        payload={"resources": []},
+                        transport=_forbid_transport,
+                    )
+                self.assertEqual(str(ctx.exception), "Invalid Vanta bearer access token syntax")
+                self.assertNotIn(secret_marker, str(ctx.exception))
+                self.assertNotIn(secret_marker, repr(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)
+
+        for bad_token in malformed_tokens:
+            if not isinstance(bad_token, str) or not bad_token:
+                continue
+            with self.subTest(phase="oauth_response", bad_token=repr(bad_token)[:40]):
+                def _return_bad_token(
+                    _req: Any, _timeout: float, tok: str = bad_token
+                ) -> tuple[int, bytes]:
+                    return 200, json.dumps({"access_token": tok}).encode("utf-8")
+
+                with self.assertRaises(adapter.VantaTransportError) as ctx:
+                    adapter.fetch_vanta_access_token(
+                        client_id="cid",
+                        client_secret="csec",
+                        transport=_return_bad_token,
+                    )
+                self.assertEqual(str(ctx.exception), "Invalid Vanta bearer access token syntax")
+                self.assertNotIn(secret_marker, str(ctx.exception))
+                self.assertNotIn(secret_marker, repr(ctx.exception))
+
+        # Valid RFC 6750 dotted and base64-padded tokens pass validation cleanly.
+        for good_token in (
+            "vanta_test_token_123",
+            "seg1.seg2.abc_def-123~+/",
+            "YWJjZGVmMTIzNA==",
+        ):
+            with self.subTest(good_token=good_token):
+                res = adapter.push_vanta_custom_resources(
+                    access_token=good_token,
+                    custom_resource_id="cr-sox-404",
+                    payload={"resources": []},
+                    transport=lambda _req, _t: (200, b'{"ok":true}'),
+                )
+                self.assertEqual(res["http_status"], 200)
+
+    def test_transport_enforces_bounded_response_size_without_content_length(self) -> None:
+        class _StreamingResponse:
+            def __init__(
+                self,
+                total_bytes: int,
+                *,
+                headers: Message | None = None,
+                status: int = 200,
+                byte_val: bytes = b"x",
+            ) -> None:
+                self.status = status
+                self.headers = headers if headers is not None else Message()
+                self._remaining = total_bytes
+                self._byte_val = byte_val
+                self.read_sizes: list[int | None] = []
+                self.total_read = 0
+                self.closed = False
+
+            def read(self, amt: int | None = None) -> bytes:
+                self.read_sizes.append(amt)
+                if amt is None or amt < 0:
+                    raise AssertionError("Unbounded resp.read() must not be called")
+                if self._remaining <= 0:
+                    return b""
+                n = min(amt, self._remaining)
+                self._remaining -= n
+                self.total_read += n
+                return self._byte_val * n
+
+            def close(self) -> None:
+                self.closed = True
+
+            def __enter__(self) -> _StreamingResponse:
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self.close()
+
+        req = urllib.request.Request(
+            "https://api.vanta.com/v1/resources/custom-resources/synthetic-resource-id-999",
+            method="PUT",
+        )
+
+        # 1. Oversized streaming response WITHOUT Content-Length stops right past limit.
+        huge_resp = _StreamingResponse(adapter.MAX_VANTA_RESPONSE_BYTES * 4)
+        with mock.patch.object(urllib.request.OpenerDirector, "open", return_value=huge_resp):
+            with self.assertRaises(adapter.VantaTransportError) as ctx_over:
+                adapter._default_urlopen_transport(req, 5.0)
+        self.assertTrue(huge_resp.closed)
+        self.assertEqual(huge_resp.total_read, adapter.MAX_VANTA_RESPONSE_BYTES + 1)
+        self.assertTrue(all(size is not None and 0 < size <= 65536 for size in huge_resp.read_sizes))
+        self.assertIn("exceeded", str(ctx_over.exception))
+        self.assertNotIn("synthetic-resource-id-999", str(ctx_over.exception))
+
+        # 2. Exact-limit response WITHOUT Content-Length succeeds.
+        exact_resp = _StreamingResponse(adapter.MAX_VANTA_RESPONSE_BYTES, byte_val=b"a")
+        with mock.patch.object(urllib.request.OpenerDirector, "open", return_value=exact_resp):
+            status, data = adapter._default_urlopen_transport(req, 5.0)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data), adapter.MAX_VANTA_RESPONSE_BYTES)
+        self.assertTrue(exact_resp.closed)
+
+        # 3. Oversized Content-Length fails fast before reading any body bytes.
+        big_headers = Message()
+        big_headers["Content-Length"] = str(adapter.MAX_VANTA_RESPONSE_BYTES + 1)
+        cl_resp = _StreamingResponse(adapter.MAX_VANTA_RESPONSE_BYTES + 1, headers=big_headers)
+        with mock.patch.object(urllib.request.OpenerDirector, "open", return_value=cl_resp):
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter._default_urlopen_transport(req, 5.0)
+        self.assertEqual(cl_resp.read_sizes, [])
+        self.assertTrue(cl_resp.closed)
+
+        # 4. OAuth and resource endpoints reject oversized bodies before JSON decoding.
+        oversized_raw = b"{" + b" " * adapter.MAX_VANTA_RESPONSE_BYTES + b"}"
+        with mock.patch.object(
+            adapter.json,
+            "loads",
+            side_effect=AssertionError("json.loads must not run on oversized response"),
+        ):
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter.fetch_vanta_access_token(
+                    client_id="cid",
+                    client_secret="csec",
+                    transport=lambda _r, _t: (200, oversized_raw),
+                )
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter.push_vanta_custom_resources(
+                    access_token="valid_token_123",
+                    custom_resource_id="cr-sox-404",
+                    payload={"resources": []},
+                    transport=lambda _r, _t: (200, oversized_raw),
+                )
+
+    def test_transport_wraps_interrupted_reads_and_http_exceptions_safely(self) -> None:
+        class _InterruptingResponse:
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self.status = 200
+                self.headers = Message()
+                self._exc = exc_to_raise
+                self._calls = 0
+                self.closed = False
+
+            def read(self, _amt: int | None = None) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return b'{"partial":'
+                raise self._exc
+
+            def close(self) -> None:
+                self.closed = True
+
+            def __enter__(self) -> _InterruptingResponse:
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self.close()
+
+        req = urllib.request.Request(
+            "https://api.vanta.com/v1/resources/custom-resources/synthetic-resource-id-999",
+            method="PUT",
+        )
+        cases: list[tuple[str, BaseException, str]] = [
+            ("timeout", TimeoutError("timed out internal_timeout_detail"), "internal_timeout_detail"),
+            (
+                "incomplete_read",
+                http.client.IncompleteRead(b'{"message":"cutoff', 200),
+                "cutoff",
+            ),
+            (
+                "conn_reset",
+                ConnectionResetError("reset internal_peer_detail"),
+                "internal_peer_detail",
+            ),
+            (
+                "remote_disconnected",
+                http.client.RemoteDisconnected("internal_disconnect_detail"),
+                "internal_disconnect_detail",
+            ),
+        ]
+        for name, exc_obj, secret_snippet in cases:
+            with self.subTest(case=name):
+                resp = _InterruptingResponse(exc_obj)
+                with mock.patch.object(urllib.request.OpenerDirector, "open", return_value=resp):
+                    with self.assertRaises(adapter.VantaTransportError) as ctx:
+                        adapter._default_urlopen_transport(req, 5.0)
+                self.assertTrue(resp.closed)
+                msg = str(ctx.exception)
+                self.assertIn(
+                    "https://api.vanta.com/v1/resources/custom-resources/<redacted>",
+                    msg,
+                )
+                self.assertNotIn("synthetic-resource-id-999", msg)
+                self.assertNotIn(secret_snippet, msg)
+                self.assertNotIn(secret_snippet, repr(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)
+
+        # HTTPException raised during opener.open itself is also wrapped and sanitized.
+        with mock.patch.object(
+            urllib.request.OpenerDirector,
+            "open",
+            side_effect=http.client.BadStatusLine("BAD_STATUS_DETAIL"),
+        ):
+            with self.assertRaises(adapter.VantaTransportError) as ctx_open:
+                adapter._default_urlopen_transport(req, 5.0)
+        self.assertNotIn("BAD_STATUS_DETAIL", str(ctx_open.exception))
+        self.assertNotIn("synthetic-resource-id-999", str(ctx_open.exception))
+        self.assertIsNone(ctx_open.exception.__cause__)

@@ -50,9 +50,12 @@ jobs:
           python3 -I - "${GITHUB_REF}" <<'PY'
           import json
           import ipaddress
+          import os
           import pathlib
           import re
+          import stat
           import sys
+          import tempfile
           import tomllib
 
           SEMVER_RE = re.compile(
@@ -148,6 +151,74 @@ jobs:
                   raise ValueError(f"Release version {new_tag!r} is not a valid OCI tag")
               return f"{repository}:{new_tag}"
 
+          def read_regular_utf8(path: pathlib.Path) -> tuple[str, os.stat_result]:
+              lst = path.lstat()
+              if not stat.S_ISREG(lst.st_mode):
+                  raise ValueError(f"{path.name} must be a regular file, not a symlink or special file")
+              flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+              if hasattr(os, "O_NONBLOCK"):
+                  flags |= os.O_NONBLOCK
+              if hasattr(os, "O_BINARY"):
+                  flags |= os.O_BINARY
+              fd = os.open(path, flags)
+              try:
+                  fst = os.fstat(fd)
+                  if not stat.S_ISREG(fst.st_mode):
+                      raise ValueError(f"{path.name} must be a regular file")
+                  if (os.name == "posix" or (lst.st_ino and fst.st_ino)) and (
+                      fst.st_dev,
+                      fst.st_ino,
+                  ) != (lst.st_dev, lst.st_ino):
+                      raise ValueError(f"{path.name} changed while opening")
+                  with os.fdopen(fd, "rb") as reader:
+                      fd = -1
+                      return reader.read().decode("utf-8"), fst
+              finally:
+                  if fd >= 0:
+                      os.close(fd)
+
+          def atomic_replace_regular_utf8(
+              path: pathlib.Path, content: str, orig_stat: os.stat_result
+          ) -> None:
+              checkout_dir = pathlib.Path.cwd().resolve()
+              if path.is_absolute() or len(path.parts) != 1 or path.name in ("", ".", ".."):
+                  raise ValueError(f"Refusing to rewrite manifest outside checkout root: {str(path)!r}")
+              target = checkout_dir / path.name
+              if target.parent != checkout_dir:
+                  raise ValueError(f"Manifest target {str(target)!r} escapes checkout directory")
+              data = content.encode("utf-8")
+              tmp_fd, tmp_name = tempfile.mkstemp(
+                  prefix=f".{path.name}.",
+                  suffix=".tmp",
+                  dir=checkout_dir,
+              )
+              tmp_path = pathlib.Path(tmp_name)
+              try:
+                  with os.fdopen(tmp_fd, "wb") as writer:
+                      tmp_fd = -1
+                      writer.write(data)
+                      writer.flush()
+                      os.fsync(writer.fileno())
+                      if hasattr(os, "fchmod"):
+                          os.fchmod(writer.fileno(), stat.S_IMODE(orig_stat.st_mode))
+                  cur_lstat = target.lstat()
+                  if not stat.S_ISREG(cur_lstat.st_mode):
+                      raise ValueError(f"{path.name} must remain a regular file before replacement")
+                  if (os.name == "posix" or (orig_stat.st_ino and cur_lstat.st_ino)) and (
+                      cur_lstat.st_dev,
+                      cur_lstat.st_ino,
+                  ) != (orig_stat.st_dev, orig_stat.st_ino):
+                      raise ValueError(f"{path.name} changed before atomic replacement")
+                  os.replace(tmp_path, target)
+              except BaseException:
+                  if tmp_fd >= 0:
+                      os.close(tmp_fd)
+                  try:
+                      tmp_path.unlink(missing_ok=True)
+                  except OSError:
+                      pass
+                  raise
+
           git_ref = sys.argv[1]
           if not git_ref.startswith("refs/tags/v"):
               raise ValueError(f"Expected Git tag ref starting with 'refs/tags/v', got {git_ref!r}")
@@ -156,7 +227,8 @@ jobs:
               raise ValueError(f"Git tag version {ver!r} from {git_ref!r} is not valid SemVer")
 
           pyproject_path = pathlib.Path("pyproject.toml")
-          pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+          pyproject_text, _ = read_regular_utf8(pyproject_path)
+          pyproject = tomllib.loads(pyproject_text)
           project = pyproject.get("project")
           if not isinstance(project, dict) or not isinstance(project.get("version"), str):
               raise ValueError("pyproject.toml is missing string [project].version")
@@ -169,7 +241,8 @@ jobs:
               )
 
           path = pathlib.Path("server.json")
-          doc = json.loads(path.read_text(encoding="utf-8"))
+          server_text, server_stat = read_regular_utf8(path)
+          doc = json.loads(server_text)
           if not isinstance(doc, dict):
               raise ValueError("server.json root must be a JSON object")
           doc["version"] = ver
@@ -184,13 +257,17 @@ jobs:
                   pkg["version"] = ver
               elif reg_type == "oci":
                   pkg["identifier"] = rewrite_oci_identifier(pkg.get("identifier", ""), ver)
-          path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+          atomic_replace_regular_utf8(path, json.dumps(doc, indent=2) + "\n", server_stat)
           PY
 
       - name: Run local manifest validation
+        id: local_manifest
         run: |
           set -euo pipefail
+          digest="$(sha256sum server.json | cut -c1-64)"
           python3 -I scripts/validate_mcp_manifests.py
+          printf '%s  %s\n' "$digest" server.json | sha256sum -c -
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Install Cosign for publisher binary verification
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
@@ -230,10 +307,15 @@ jobs:
 
       - name: Validate server.json with mcp-publisher
         id: validated
+        env:
+          LOCAL_DIGEST: ${{ steps.local_manifest.outputs.digest }}
         run: |
           set -euo pipefail
+          [[ "$LOCAL_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$LOCAL_DIGEST" server.json | sha256sum -c -
           ./mcp-publisher validate server.json
-          printf 'digest=%s\n' "$(sha256sum server.json | cut -c1-64)" >> "$GITHUB_OUTPUT"
+          printf '%s  %s\n' "$LOCAL_DIGEST" server.json | sha256sum -c -
+          printf 'digest=%s\n' "$LOCAL_DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Upload validated server.json artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

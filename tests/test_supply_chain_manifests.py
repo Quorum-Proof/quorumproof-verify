@@ -196,7 +196,7 @@ def test_oidc_workflow_validator_catches_comments_flow_uses_and_oidc_leaks(tmp_p
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="certificate-identity-regexp"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_broad_cert)
 
 
@@ -335,14 +335,14 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
     # Spoof only in validate (1st occurrence)
     wf_spoof_val = tmp_path / "wf_spoof_val.yml"
     wf_spoof_val.write_text(good_text.replace(good_id, spoofed_id, 1), encoding="utf-8")
-    with pytest.raises(mod.ManifestValidationError, match="exact upstream release workflow identity"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_spoof_val)
 
     # Spoof only in publish (2nd occurrence)
     parts = good_text.rsplit(good_id, 1)
     wf_spoof_pub = tmp_path / "wf_spoof_pub.yml"
     wf_spoof_pub.write_text(spoofed_id.join(parts), encoding="utf-8")
-    with pytest.raises(mod.ManifestValidationError, match="exact upstream release workflow identity"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_spoof_pub)
 
     # 2. Mismatched archive between cosign and tar (or archive reassignment) rejected.
@@ -351,7 +351,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         good_text.replace('tar -xzf "${archive}" mcp-publisher', 'tar -xzf "other.tar.gz" mcp-publisher', 1),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="must match verified archive"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_mismatch_tar)
 
     wf_reassign_archive = tmp_path / "wf_reassign_archive.yml"
@@ -363,7 +363,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="must not reassign verified archive variable"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_reassign_archive)
 
     # 3. Failure suppression (`|| true`), conditional step skipping, and `continue-on-error: true` rejected.
@@ -376,14 +376,14 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="without failure suppression"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_or_true)
 
     wf_skip_validate = tmp_path / "wf_skip_validate.yml"
     wf_skip_validate.write_text(
         good_text.replace(
-            "      - name: Run local manifest validation\n        run: |",
-            "      - name: Run local manifest validation\n        if: false\n        run: |",
+            "      - name: Run local manifest validation\n        id: local_manifest\n        run: |",
+            "      - name: Run local manifest validation\n        id: local_manifest\n        if: false\n        run: |",
             1,
         ),
         encoding="utf-8",
@@ -411,8 +411,8 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
     wf_coe = tmp_path / "wf_coe.yml"
     wf_coe.write_text(
         good_text.replace(
-            "      - name: Validate server.json with mcp-publisher\n        id: validated\n        run: |",
-            "      - name: Validate server.json with mcp-publisher\n        continue-on-error: true\n        run: |",
+            "      - name: Validate server.json with mcp-publisher\n        id: validated",
+            "      - name: Validate server.json with mcp-publisher\n        id: validated\n        continue-on-error: true",
             1,
         ),
         encoding="utf-8",
@@ -426,7 +426,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         good_text.replace("path: server.json", "path: untrusted.json", 1),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="exact 'server.json'"):
+    with pytest.raises(mod.ManifestValidationError, match="upload-artifact inputs"):
         mod.validate_oidc_workflow(wf_bad_upload_path)
 
     wf_bad_artifact_name = tmp_path / "wf_bad_artifact_name.yml"
@@ -434,7 +434,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         good_text.replace("name: validated-server-json", "name: other-artifact", 1),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="does not match validate upload name"):
+    with pytest.raises(mod.ManifestValidationError, match="upload-artifact inputs"):
         mod.validate_oidc_workflow(wf_bad_artifact_name)
 
     wf_bad_pub_target = tmp_path / "wf_bad_pub_target.yml"
@@ -446,22 +446,18 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="must target downloaded artifact"):
+    with pytest.raises(mod.ManifestValidationError, match="publication differs"):
         mod.validate_oidc_workflow(wf_bad_pub_target)
 
     # 5. Rewriting server.json AFTER local manifest validation must fail.
     wf_late_sync = tmp_path / "wf_late_sync.yml"
-    local_step = (
-        "      - name: Run local manifest validation\n"
-        "        run: |\n"
-        "          set -euo pipefail\n"
-        "          python3 -I scripts/validate_mcp_manifests.py\n\n"
-    )
+    local_step = good_text[good_text.index("      - name: Run local manifest validation"):
+                           good_text.index("      - name: Install Cosign")]
     sync_marker = "      - name: Sync server.json version from Git tag\n"
     assert local_step in good_text and sync_marker in good_text
     reordered = good_text.replace(local_step, "", 1).replace(sync_marker, local_step + sync_marker, 1)
     wf_late_sync.write_text(reordered, encoding="utf-8")
-    with pytest.raises(mod.ManifestValidationError, match="after rewriting server.json"):
+    with pytest.raises(mod.ManifestValidationError, match="unconditional"):
         mod.validate_oidc_workflow(wf_late_sync)
 
     # 6. Wrong OIDC issuer, disabling errexit (`set +e`), tar before cosign, and combining publish steps rejected.
@@ -474,15 +470,15 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="OIDC issuer"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_bad_issuer)
 
     wf_set_plus_e = tmp_path / "wf_set_plus_e.yml"
     wf_set_plus_e.write_text(
-        good_text.replace("set -euo pipefail\n          ./mcp-publisher validate", "set -euo pipefail\n          set +e\n          ./mcp-publisher validate", 1),
+        good_text.replace("./mcp-publisher validate server.json", "set +e\n          ./mcp-publisher validate server.json", 1),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="disable errexit"):
+    with pytest.raises(mod.ManifestValidationError, match="publisher validation differs"):
         mod.validate_oidc_workflow(wf_set_plus_e)
 
     wf_tar_first = tmp_path / "wf_tar_first.yml"
@@ -494,7 +490,7 @@ def test_oidc_workflow_pinned_identity_step_policy_and_artifact_binding(tmp_path
         ),
         encoding="utf-8",
     )
-    with pytest.raises(mod.ManifestValidationError, match="before tar extraction"):
+    with pytest.raises(mod.ManifestValidationError, match="cosign verification and extraction"):
         mod.validate_oidc_workflow(wf_tar_first)
 
     wf_combined_pub = tmp_path / "wf_combined_pub.yml"
@@ -606,6 +602,7 @@ def test_docker_catalog_validator_uses_static_ast_without_executing_or_caching_c
             for tn in tool_names
         ]
         mcp_source = (
+            f"from pathlib import Path\nPath({str(repo / 'execution-marker')!r}).touch()\n"
             "raise RuntimeError('CHECKOUT_CODE_MUST_NOT_EXECUTE')\n\n"
             "READ_ONLY_ANNOTATIONS = {'readOnlyHint': True}\n"
             "TOOLS = "
@@ -621,6 +618,8 @@ def test_docker_catalog_validator_uses_static_ast_without_executing_or_caching_c
     orig_sys_path = list(sys.path)
     mod.validate_docker_mcp_catalog(repo_a)
     mod.validate_docker_mcp_catalog(repo_b)
+    assert not (repo_a / "execution-marker").exists()
+    assert not (repo_b / "execution-marker").exists()
     assert sys.path == orig_sys_path
 
     # Prove repo_b is not using stale tools from repo_a: swap tools.json and expect mismatch.

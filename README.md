@@ -127,17 +127,21 @@ docker run -i --rm --network=none --read-only --cap-drop=ALL \
   quorumproof-verify-mcp
 ```
 
+The image builder accepts only the CPython 3.12 Linux wheels recorded in `deploy/docker-mcp/requirements.lock` for amd64 and arm64. When updating dependencies, review the wheel hashes and the lock digest in the Dockerfile. Build and test that commit before pinning its Git ID in `server.yaml` and its Dockerfile digest in `_DOCKER_REVIEWED_SOURCE`.
+
 ### Official MCP Registry Metadata
 
 - Registry namespace: `io.github.Quorum-Proof/quorumproof-verify` (`server.json`, published via GitHub Actions OIDC in `.github/workflows/publish-mcp-registry.yml`)
 - PyPI ownership linkage marker: `mcp-name: io.github.Quorum-Proof/quorumproof-verify`
 - DNS-verified Streamable HTTP namespace: `com.quorumproof/quorumproof-mcp` (`deploy/official-mcp-registry/server.com-quorumproof.json`)
 
+Release checks compare each complete workflow script against its reviewed SHA-256 in `scripts/validate_mcp_manifests.py`. When an intentional script change is reviewed, update its entry in `_RELEASE_SCRIPTS` using the parsed YAML `run` string encoded as UTF-8, including its final newline. The local validator and publisher must both accept the same manifest bytes before upload.
+
 ## 5. GitHub Action (PCAOB AS 2201 / SOX 404 ITGC Release Gate)
 
 Run offline SHA-256 and Ed25519 evidence bundle verification in CI (Linux, macOS, and Windows runners) and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`.
 
-**Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which can require network access unless Python and wheels are cached or supplied via `package-source`.
+**Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which may require network access. A trusted local `package-source` changes the verifier package only. The installer still requests `cryptography` separately and ignores inherited pip settings. For disconnected use, preinstall both packages and set `skip-install` as shown below.
 
 Provision the trusted signer public key independently in a read-only runner location. Keep it outside the pull request checkout and the evidence bundle.
 
@@ -168,6 +172,8 @@ Preinstall `quorumproof-verify` and `cryptography` into the runner environment v
 Pin `uses:` to a reviewed 40-character release commit SHA (with the release version such as `# v1` as a comment) rather than a mutable tag alone.
 
 Outputs: `verdict`, `bundle_sha256`, `chain_head_sha256`, `matched_count`, `drift_count`, `signature_verified`, `action_exit_code`, `verifier_exit_code`, and `exit_code`. By default (`allow-unsigned: 'false'`), a trusted `pubkey` and verified Ed25519 signature are required to pass; unsigned bundles fail closed with exit code `3` unless `allow-unsigned: 'true'` is explicitly set for integrity-only checks (`INTEGRITY_OK_UNSIGNED`). When `fail-on-hold` is `'true'`, an authentic signed `HOLD_REGRESSION_DETECTED` bundle reports `verifier_exit_code=0` and blocks the release step with `action_exit_code=2` (`exit_code=2`); any tamper or invalid signature fails closed with exit code `3`.
+
+Use the final step result together with the outputs. If a write or close fails, the action fails and attempts to append a correction without truncating shared files. The Markdown summary shows omitted row counts when it reaches its 1 MiB budget. The verifier still checks every row.
 
 ## 6. Vanta Private Integration `.qpb` Evidence Adapter
 

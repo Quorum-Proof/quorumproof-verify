@@ -28,6 +28,7 @@ _LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x85\u2028\u2029]")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _REQUIRED_CHECK_STR_FIELDS = ("check_id", "invoice_or_order")
 _REQUIRED_CHECK_INT_FIELDS = ("expected_cents", "actual_cents", "delta_cents")
+MAX_STEP_SUMMARY_BYTES = 1024 * 1024
 
 
 def _expand_input_path(raw: str, *, name: str) -> Path:
@@ -55,13 +56,30 @@ def _parse_bool(raw: str | None, *, default: bool = False, name: str = "boolean 
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Verifier JSON output contains duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Verifier JSON output contains nonstandard constant {constant!r}")
+
+
 def _parse_verifier_json_output(raw_stdout: str) -> dict[str, Any]:
     """Parse one complete JSON object from verifier output, rejecting malformed or ambiguous text."""
     if not isinstance(raw_stdout, str) or not raw_stdout.strip():
         raise ValueError("Verifier produced empty output")
     try:
-        decoded = json.loads(raw_stdout)
-    except ValueError as exc:
+        decoded = json.loads(
+            raw_stdout,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except json.JSONDecodeError as exc:
         raise ValueError("Verifier emitted non-JSON output") from exc
     if not isinstance(decoded, dict):
         raise ValueError("Verifier JSON output must be a JSON object")
@@ -220,43 +238,141 @@ def _write_text_append(stream, data: bytes) -> None:
     stream.flush()
 
 
-@contextmanager
-def _publication(path: str | None, content: str):
-    """Hold the original file open until all later publication steps commit."""
-    if not path:
-        yield
-        return
-    data = content.encode("utf-8")
-    with Path(path).open("a+b", buffering=0) as stream:
-        fd = stream.fileno()
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+def _is_windows_reparse_point(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (attrs & reparse_flag))
+
+
+def _open_publication_fd(target: str | os.PathLike[str], _flags: int) -> int:
+    """Open a regular publication destination without following symlinks; create missing files with 0600."""
+    target_path = os.fspath(target)
+    base_flags = (
+        os.O_RDWR
+        | os.O_APPEND
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    fd = -1
+    created = False
+    for _ in range(3):
+        if nofollow == 0:
+            try:
+                pre_lst = os.lstat(target_path)
+            except FileNotFoundError:
+                pre_lst = None
+            if pre_lst is not None:
+                if stat.S_ISLNK(pre_lst.st_mode) or _is_windows_reparse_point(pre_lst):
+                    raise OSError("GitHub file must not be a symlink")
+                if not stat.S_ISREG(pre_lst.st_mode):
+                    raise OSError("GitHub file must be a regular file")
+
+        try:
+            fd = os.open(target_path, base_flags | nofollow)
+            created = False
+            break
+        except FileNotFoundError:
+            try:
+                fd = os.open(
+                    target_path,
+                    base_flags | os.O_CREAT | os.O_EXCL | nofollow,
+                    0o600,
+                )
+                created = True
+                break
+            except FileExistsError:
+                continue
+    else:
+        raise OSError("GitHub file changed concurrently during open")
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
             raise OSError("GitHub file must be a regular file")
+        if nofollow == 0:
+            post_lst = os.lstat(target_path)
+            if stat.S_ISLNK(post_lst.st_mode) or _is_windows_reparse_point(post_lst):
+                raise OSError("GitHub file must not be a symlink")
+            if not os.path.samestat(post_lst, fst):
+                raise OSError("GitHub file changed concurrently during open")
+        if created and hasattr(os, "fchmod"):
+            if stat.S_IMODE(fst.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+        if hasattr(os, "O_NONBLOCK") and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_publication_stream(path: str):
+    """Open and exclusively lock a regular publication file without following symlinks."""
+    stream = open(path, "a+b", buffering=0, opener=_open_publication_fd)
+    try:
+        fd = stream.fileno()
         # The OS releases these locks when the descriptor closes. Fail on
         # contention instead of deadlocking on aliased summary/output files.
         if os.name == "nt":
             import msvcrt
+
             stream.seek(0)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
+
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original = os.fstat(fd).st_size
+    except BaseException:
         try:
-            _write_text_append(stream, data)
-            yield
-        except BaseException as error:
-            try:
-                # Never discard a different writer's suffix, even when the
-                # writer did not participate in our advisory lock protocol.
-                end = os.fstat(fd).st_size
-                stream.seek(original)
-                if (not original <= end <= original + len(data)
-                        or stream.read(len(data) + 1) != data[:end - original]):
-                    raise OSError("file changed during publication")
-                os.ftruncate(fd, original)
-            except OSError as failure:
-                raise OSError(f"{error}. Rollback failed: {failure}") from failure
-            raise
+            stream.close()
+        except OSError:
+            pass
+        raise
+    return stream
+
+
+def _stream_needs_leading_newline(stream, size: int) -> bool:
+    if size <= 0:
+        return False
+    stream.seek(size - 1)
+    return stream.read(1) != b"\n"
+
+
+def _append_locked(stream, data: bytes, *, max_total_bytes: int | None = None) -> None:
+    if not data:
+        return
+    size = os.fstat(stream.fileno()).st_size
+    if _stream_needs_leading_newline(stream, size):
+        data = b"\n" + data
+    if max_total_bytes is not None and size + len(data) > max_total_bytes:
+        raise OSError(
+            f"Append of {len(data)} bytes would exceed {max_total_bytes}-byte limit "
+            f"(current size {size})"
+        )
+    stream.seek(0, os.SEEK_END)
+    _write_text_append(stream, data)
+
+
+@contextmanager
+def _publication(path: str | None, content: str):
+    """Open, lock, and append to a shared GitHub destination without truncating concurrent writes."""
+    if not path:
+        yield
+        return
+    data = content.encode("utf-8")
+    stream = _open_publication_stream(path)
+    try:
+        _append_locked(stream, data)
+        yield
+    except BaseException:
+        try:
+            stream.close()
+        except OSError:
+            pass
+        raise
+    stream.close()
 
 
 def _build_outputs(
@@ -351,9 +467,15 @@ def _render_step_summary(
     error_code: str,
     error_message: str,
     checks: list[dict[str, Any]],
+    max_bytes: int = MAX_STEP_SUMMARY_BYTES,
 ) -> str:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError(f"Step summary byte budget must be a nonnegative integer, got {max_bytes!r}")
+
+    validated_checks = [_validate_check_item(item, idx) for idx, item in enumerate(checks)]
+
     llm_cell = str(llm_calls_in_verdict_path) if llm_calls_in_verdict_path is not None else "unavailable"
-    lines: list[str] = [
+    header_lines: list[str] = [
         "## QuorumProof Offline Release Verification",
         "",
         "| Field | Value |",
@@ -372,7 +494,7 @@ def _render_step_summary(
     ]
 
     if error_code:
-        lines.extend(
+        header_lines.extend(
             [
                 "",
                 "### Failure Details (Fail-Closed)",
@@ -382,32 +504,129 @@ def _render_step_summary(
             ]
         )
 
-    if checks:
-        lines.extend(
-            [
-                "",
-                "### Verified Check Ledger",
-                "",
-                "| Check ID | Record | Expected | Actual | Delta | Status |",
-                "| --- | --- | ---: | ---: | ---: | --- |",
-            ]
-        )
-        for idx, item in enumerate(checks):
-            validated = _validate_check_item(item, idx)
-            status = "PASS" if validated["passed"] else "HOLD"
-            lines.append(
-                "| `{check_id}` | `{rec}` | {exp} | {act} | {delta} | `{status}` |".format(
-                    check_id=_md_cell(validated["check_id"]),
-                    rec=_md_cell(validated["invoice_or_order"]),
-                    exp=_format_cents(validated["expected_cents"]),
-                    act=_format_cents(validated["actual_cents"]),
-                    delta=_format_delta_cents(validated["delta_cents"]),
-                    status=status,
-                )
-            )
+    def _lines_utf8_bytes(seq: list[str]) -> int:
+        return sum(len(line.encode("utf-8")) + 1 for line in seq)
 
-    lines.append("")
-    return "\n".join(lines)
+    header_bytes = _lines_utf8_bytes(header_lines)
+    if header_bytes > max_bytes:
+        raise ValueError(
+            f"Step summary header requires {header_bytes} UTF-8 bytes, exceeding budget of {max_bytes} bytes"
+        )
+
+    if not validated_checks:
+        return "\n".join(header_lines) + "\n"
+
+    ledger_header_lines = [
+        "",
+        "### Verified Check Ledger",
+        "",
+        "| Check ID | Record | Expected | Actual | Delta | Status |",
+        "| --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    ledger_header_bytes = _lines_utf8_bytes(ledger_header_lines)
+    total_checks = len(validated_checks)
+    total_hold = sum(1 for item in validated_checks if not item["passed"])
+
+    def _omission_lines(omitted_count: int, omitted_hold: int) -> list[str]:
+        return [
+            "",
+            (
+                f"_Omitted {omitted_count} of {total_checks} verified check ledger "
+                f"entries ({omitted_hold} HOLD) to stay within the {max_bytes}-byte "
+                "step summary UTF-8 budget._"
+            ),
+        ]
+
+    rendered_rows: list[tuple[str, int, bool]] = []
+    used_bytes = header_bytes + ledger_header_bytes
+    truncated = False
+
+    if used_bytes > max_bytes:
+        truncated = True
+    else:
+        for validated in validated_checks:
+            status = "PASS" if validated["passed"] else "HOLD"
+            row = "| `{check_id}` | `{rec}` | {exp} | {act} | {delta} | `{status}` |".format(
+                check_id=_md_cell(validated["check_id"]),
+                rec=_md_cell(validated["invoice_or_order"]),
+                exp=_format_cents(validated["expected_cents"]),
+                act=_format_cents(validated["actual_cents"]),
+                delta=_format_delta_cents(validated["delta_cents"]),
+                status=status,
+            )
+            row_bytes = len(row.encode("utf-8")) + 1
+            if used_bytes + row_bytes > max_bytes:
+                truncated = True
+                break
+            rendered_rows.append((row, row_bytes, validated["passed"]))
+            used_bytes += row_bytes
+
+    if not truncated:
+        lines = header_lines + ledger_header_lines + [row for row, _, _ in rendered_rows]
+    else:
+        included_hold = sum(1 for _, _, passed in rendered_rows if not passed)
+        omitted_count = total_checks - len(rendered_rows)
+        omitted_hold = total_hold - included_hold
+        notice_lines = _omission_lines(omitted_count, omitted_hold)
+        notice_bytes = _lines_utf8_bytes(notice_lines)
+
+        while rendered_rows and used_bytes + notice_bytes > max_bytes:
+            _, popped_bytes, popped_passed = rendered_rows.pop()
+            used_bytes -= popped_bytes
+            omitted_count += 1
+            if not popped_passed:
+                omitted_hold += 1
+            notice_lines = _omission_lines(omitted_count, omitted_hold)
+            notice_bytes = _lines_utf8_bytes(notice_lines)
+
+        if rendered_rows and used_bytes + notice_bytes <= max_bytes:
+            lines = (
+                header_lines
+                + ledger_header_lines
+                + [row for row, _, _ in rendered_rows]
+                + notice_lines
+            )
+        else:
+            omitted_count = total_checks
+            omitted_hold = total_hold
+            notice_lines = _omission_lines(omitted_count, omitted_hold)
+            notice_bytes = _lines_utf8_bytes(notice_lines)
+            if header_bytes + notice_bytes > max_bytes:
+                raise ValueError(
+                    f"Step summary requires {header_bytes + notice_bytes} UTF-8 bytes, "
+                    f"exceeding budget of {max_bytes} bytes"
+                )
+            lines = header_lines + notice_lines
+
+    result = "\n".join(lines) + "\n"
+    if len(result.encode("utf-8")) > max_bytes:
+        raise ValueError(f"Rendered step summary exceeded UTF-8 byte budget of {max_bytes} bytes")
+    return result
+
+
+def _publish_step_summary(summary_path: str, summary_kwargs: Mapping[str, Any]) -> None:
+    stream = _open_publication_stream(summary_path)
+    try:
+        st = os.fstat(stream.fileno())
+        needs_nl = _stream_needs_leading_newline(stream, st.st_size)
+        remaining = MAX_STEP_SUMMARY_BYTES - st.st_size - (1 if needs_nl else 0)
+        if remaining < 0:
+            raise OSError(
+                f"GITHUB_STEP_SUMMARY already exceeds {MAX_STEP_SUMMARY_BYTES}-byte limit"
+            )
+        rendered = _render_step_summary(**summary_kwargs, max_bytes=remaining)
+        _append_locked(
+            stream,
+            rendered.encode("utf-8"),
+            max_total_bytes=MAX_STEP_SUMMARY_BYTES,
+        )
+    except BaseException:
+        try:
+            stream.close()
+        except OSError:
+            pass
+        raise
+    stream.close()
 
 
 def _write_step_summary(
@@ -429,23 +648,24 @@ def _write_step_summary(
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
-    rendered = _render_step_summary(
-        bundle_dir=bundle_dir,
-        verdict=verdict,
-        bundle_sha256=bundle_sha256,
-        chain_head_sha256=chain_head_sha256,
-        matched_count=matched_count,
-        drift_count=drift_count,
-        signature_verified=signature_verified,
-        action_exit_code=action_exit_code,
-        verifier_exit_code=verifier_exit_code,
-        llm_calls_in_verdict_path=llm_calls_in_verdict_path,
-        error_code=error_code,
-        error_message=error_message,
-        checks=checks,
+    _publish_step_summary(
+        summary_path,
+        {
+            "bundle_dir": bundle_dir,
+            "verdict": verdict,
+            "bundle_sha256": bundle_sha256,
+            "chain_head_sha256": chain_head_sha256,
+            "matched_count": matched_count,
+            "drift_count": drift_count,
+            "signature_verified": signature_verified,
+            "action_exit_code": action_exit_code,
+            "verifier_exit_code": verifier_exit_code,
+            "llm_calls_in_verdict_path": llm_calls_in_verdict_path,
+            "error_code": error_code,
+            "error_message": error_message,
+            "checks": checks,
+        },
     )
-    with _publication(summary_path, rendered):
-        pass
 
 
 def _build_report(
@@ -531,22 +751,23 @@ def _emit_result(
         return 3, fail_outputs, fail_report, json.dumps(fail_report, sort_keys=True)
 
     # 1. Render complete summary, outputs, and JSON report in memory before writing any file.
+    summary_kwargs: dict[str, Any] = {
+        "bundle_dir": bundle_dir,
+        "verdict": verdict,
+        "bundle_sha256": bundle_sha256,
+        "chain_head_sha256": chain_head_sha256,
+        "matched_count": matched_count,
+        "drift_count": drift_count,
+        "signature_verified": signature_verified,
+        "action_exit_code": action_exit_code,
+        "verifier_exit_code": verifier_exit_code,
+        "llm_calls_in_verdict_path": llm_calls_in_verdict_path,
+        "error_code": error_code,
+        "error_message": error_message,
+        "checks": checks,
+    }
     try:
-        summary_markdown = _render_step_summary(
-            bundle_dir=bundle_dir,
-            verdict=verdict,
-            bundle_sha256=bundle_sha256,
-            chain_head_sha256=chain_head_sha256,
-            matched_count=matched_count,
-            drift_count=drift_count,
-            signature_verified=signature_verified,
-            action_exit_code=action_exit_code,
-            verifier_exit_code=verifier_exit_code,
-            llm_calls_in_verdict_path=llm_calls_in_verdict_path,
-            error_code=error_code,
-            error_message=error_message,
-            checks=checks,
-        )
+        summary_markdown = _render_step_summary(**summary_kwargs)
         outputs = _build_outputs(
             verdict=verdict,
             bundle_sha256=bundle_sha256,
@@ -575,50 +796,133 @@ def _emit_result(
         action_exit_code, outputs, report, report_json = _fail_closed_state(
             "SUMMARY_FORMAT_FAILED", err_msg
         )
-        summary_markdown = _render_step_summary(
-            bundle_dir=bundle_dir,
-            verdict="TAMPER_OR_INVALID",
-            bundle_sha256="",
-            chain_head_sha256="",
-            matched_count=0,
-            drift_count=0,
-            signature_verified=False,
-            action_exit_code=3,
-            verifier_exit_code=3,
-            llm_calls_in_verdict_path=None,
-            error_code="SUMMARY_FORMAT_FAILED",
-            error_message=err_msg,
-            checks=[],
-        )
+        summary_kwargs = {
+            "bundle_dir": bundle_dir,
+            "verdict": "TAMPER_OR_INVALID",
+            "bundle_sha256": "",
+            "chain_head_sha256": "",
+            "matched_count": 0,
+            "drift_count": 0,
+            "signature_verified": False,
+            "action_exit_code": 3,
+            "verifier_exit_code": 3,
+            "llm_calls_in_verdict_path": None,
+            "error_code": "SUMMARY_FORMAT_FAILED",
+            "error_message": err_msg,
+            "checks": [],
+        }
+        try:
+            summary_markdown = _render_step_summary(**summary_kwargs)
+        except (ValueError, TypeError, KeyError):
+            summary_kwargs["bundle_dir"] = Path("<omitted>")
+            summary_kwargs["error_message"] = err_msg[:4096]
+            summary_markdown = _render_step_summary(**summary_kwargs)
 
-    # Keep both file appends provisional through the stdout flush. A failure
-    # rolls them back in reverse order before publishing a failure verdict.
+    # 2. Validate, lock, write, and close both files before emitting stdout so
+    # close errors never follow an authoritative success report on stdout.
+    # Never truncate shared destinations; append fail-closed overrides instead.
     output_path = os.environ.get("GITHUB_OUTPUT")
     code = "STEP_SUMMARY_WRITE_FAILED"
+    summary_stream = None
+    output_stream = None
     try:
-        with _publication(summary_path, summary_markdown):
+        summary_data = b""
+        summary_st = None
+        if summary_path:
+            summary_stream = _open_publication_stream(summary_path)
+            summary_st = os.fstat(summary_stream.fileno())
+            needs_nl = _stream_needs_leading_newline(summary_stream, summary_st.st_size)
+            remaining = MAX_STEP_SUMMARY_BYTES - summary_st.st_size - (1 if needs_nl else 0)
+            if remaining < 0:
+                raise OSError(
+                    f"GITHUB_STEP_SUMMARY already exceeds {MAX_STEP_SUMMARY_BYTES}-byte limit"
+                )
+            summary_data = summary_markdown.encode("utf-8")
+            if len(summary_data) > remaining:
+                summary_markdown = _render_step_summary(**summary_kwargs, max_bytes=remaining)
+                summary_data = summary_markdown.encode("utf-8")
+
+        code = "GITHUB_OUTPUT_WRITE_FAILED"
+        if output_path:
+            output_stream = _open_publication_stream(output_path)
+            if summary_st is not None and os.path.samestat(
+                summary_st, os.fstat(output_stream.fileno())
+            ):
+                raise OSError(
+                    "GITHUB_OUTPUT and GITHUB_STEP_SUMMARY must not reference the same file"
+                )
+
+        if summary_stream is not None:
+            code = "STEP_SUMMARY_WRITE_FAILED"
+            stream_to_close = summary_stream
+            summary_stream = None
+            try:
+                _append_locked(
+                    stream_to_close,
+                    summary_data,
+                    max_total_bytes=MAX_STEP_SUMMARY_BYTES,
+                )
+            except BaseException:
+                try:
+                    stream_to_close.close()
+                except OSError:
+                    pass
+                raise
+            stream_to_close.close()
+
+        if output_stream is not None:
             code = "GITHUB_OUTPUT_WRITE_FAILED"
-            with _publication(output_path, _render_outputs(outputs)):
-                code = "STDOUT_WRITE_FAILED"
-                _print_report(report_json)
+            stream_to_close = output_stream
+            output_stream = None
+            try:
+                _append_locked(stream_to_close, _render_outputs(outputs).encode("utf-8"))
+            except BaseException:
+                try:
+                    stream_to_close.close()
+                except OSError:
+                    pass
+                raise
+            stream_to_close.close()
+
+        code = "STDOUT_WRITE_FAILED"
+        _print_report(report_json)
     except (OSError, UnicodeError, ValueError) as exc:
+        for leftover in (output_stream, summary_stream):
+            if leftover is not None:
+                try:
+                    leftover.close()
+                except OSError:
+                    pass
+        output_stream = None
+        summary_stream = None
         message = f"Publication failed: {exc}"
         action_exit_code, failed, report, _ = _fail_closed_state(code, message)
-        failure_summary = _render_step_summary(
-            bundle_dir=bundle_dir, verdict="TAMPER_OR_INVALID", bundle_sha256="",
-            chain_head_sha256="", matched_count=0, drift_count=0, signature_verified=False,
-            action_exit_code=3, verifier_exit_code=3, llm_calls_in_verdict_path=None,
-            error_code=code, error_message=message, checks=[],
-        )
-        for target, path, text in (
-            ("GITHUB_STEP_SUMMARY", summary_path, failure_summary),
-            ("GITHUB_OUTPUT", output_path, _render_outputs(failed)),
-        ):
+        failure_summary_kwargs: dict[str, Any] = {
+            "bundle_dir": bundle_dir,
+            "verdict": "TAMPER_OR_INVALID",
+            "bundle_sha256": "",
+            "chain_head_sha256": "",
+            "matched_count": 0,
+            "drift_count": 0,
+            "signature_verified": False,
+            "action_exit_code": 3,
+            "verifier_exit_code": 3,
+            "llm_calls_in_verdict_path": None,
+            "error_code": code,
+            "error_message": message,
+            "checks": [],
+        }
+        if summary_path:
             try:
-                with _publication(path, text):
+                _publish_step_summary(summary_path, failure_summary_kwargs)
+            except (OSError, UnicodeError, ValueError) as retry:
+                report["message"] += f". Could not publish GITHUB_STEP_SUMMARY: {retry}"
+        if output_path:
+            try:
+                with _publication(output_path, _render_outputs(failed)):
                     pass
             except (OSError, UnicodeError, ValueError) as retry:
-                report["message"] += f". Could not publish {target}: {retry}"
+                report["message"] += f". Could not publish GITHUB_OUTPUT: {retry}"
         failure_json = json.dumps(report, sort_keys=True)
         if code == "STDOUT_WRITE_FAILED":
             print(failure_json, file=sys.stderr, flush=True)
@@ -627,6 +931,13 @@ def _emit_result(
                 _print_report(failure_json)
             except (OSError, UnicodeError, ValueError):
                 print(failure_json, file=sys.stderr, flush=True)
+    finally:
+        for leftover in (output_stream, summary_stream):
+            if leftover is not None:
+                try:
+                    leftover.close()
+                except OSError:
+                    pass
     return action_exit_code, report
 
 
