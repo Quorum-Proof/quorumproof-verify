@@ -27,11 +27,13 @@ from .crypto import (
     LEGACY_SIGNATURE,
     MANIFEST,
     CliError,
+    _unique_object,
     open_dir_nofollow,
     parse_manifest,
     required_file,
     sha256_at,
     sha256_bytes,
+    skipped_by_default,
     walk_regular_files,
 )
 from .rounding import compare_rounding_values
@@ -221,7 +223,9 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
             excludes=(),
             extra_skip_relpaths=[MANIFEST, ENVELOPE, LEGACY_SIGNATURE],
             skip_folded_inodes=[],
+            default_excludes=not fail_on_extra,
         )
+        not_checked = [] if fail_on_extra else skipped_by_default(root_fd)
         extra_files = sorted(set(present_files) - set(entries))
     finally:
         os.close(root_fd)
@@ -236,6 +240,7 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
         "missing_files": missing,
         "mismatches": mismatches,
         "extra_files": extra_files,
+        "skipped_by_default": not_checked,
     }
 
 
@@ -434,13 +439,21 @@ def serve_stdio(stdin: BinaryIO | None = None, stdout: TextIO | None = None) -> 
             out_stream.write(json.dumps(resp) + "\n")
             out_stream.flush()
             continue
-        text = raw_line.decode("utf-8", errors="replace").strip()
-        if not text:
+        if not raw_line.strip():
             continue
         try:
-            msg = json.loads(text)
-        except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-            err_msg = exc.msg if isinstance(exc, json.JSONDecodeError) else "Malformed or overly nested JSON"
+            # Two rows must not become equal on the way in: refuse bytes that are not UTF-8 and names
+            # that appear twice, instead of replacing the bytes or keeping only the last value.
+            msg = json.loads(raw_line.decode("utf-8").strip(), object_pairs_hook=_unique_object)
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                err_msg = exc.msg
+            elif isinstance(exc, UnicodeDecodeError):
+                err_msg = "Request must be UTF-8"
+            elif str(exc).startswith("Duplicate JSON key"):
+                err_msg = "Duplicate JSON key"
+            else:
+                err_msg = "Malformed or overly nested JSON"
             resp = {
                 "jsonrpc": "2.0",
                 "id": None,

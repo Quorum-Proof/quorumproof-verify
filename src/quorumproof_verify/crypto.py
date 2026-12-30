@@ -445,13 +445,30 @@ def parse_manifest(raw: bytes, required: Sequence[str] = ()) -> dict[str, str]:
     return entries
 
 
-def _is_excluded(rel: str, name: str, excludes: Sequence[str], *, is_dir: bool = False) -> bool:
-    if rel in DEFAULT_VCS_EXCLUDES:
+def _is_excluded(
+    rel: str,
+    name: str,
+    excludes: Sequence[str],
+    *,
+    is_dir: bool = False,
+    default_excludes: bool = True,
+) -> bool:
+    if default_excludes and rel in DEFAULT_VCS_EXCLUDES:
         return True
     if not is_dir and rel in DEFAULT_ROOT_ARTIFACT_FILES:
         return True
     return any(
         fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) for pat in excludes
+    )
+
+
+def skipped_by_default(root_fd: int, excludes: Sequence[str] = ()) -> list[str]:
+    """Name the root entries that are left out without the caller asking for it."""
+    return sorted(
+        name
+        for name in _list_names(root_fd)
+        if name in DEFAULT_VCS_EXCLUDES
+        and not _is_excluded(name, name, excludes, default_excludes=False)
     )
 
 
@@ -473,8 +490,13 @@ def walk_regular_files(
     excludes: Sequence[str] = (),
     extra_skip_relpaths: Iterable[str] = (),
     skip_folded_inodes: Iterable[tuple[str, tuple[int, int]]] = (),
+    default_excludes: bool = True,
 ) -> list[str]:
-    """Walk directory descriptor safely without following symlinks; return sorted relpaths."""
+    """Walk directory descriptor safely without following symlinks; return sorted relpaths.
+
+    Pass default_excludes=False when an unlisted file must not go unnoticed: a hook in .git or
+    compiled code in __pycache__ is as unsigned as any other extra file.
+    """
     skip_set = set(extra_skip_relpaths)
     skip_inode_map: dict[str, set[tuple[int, int]]] = {}
     for f_rel, ino in skip_folded_inodes:
@@ -492,7 +514,9 @@ def walk_regular_files(
         folded_counts = Counter(fold_path_part(name) for name in names)
         for name in names:
             rel = f"{prefix}/{name}" if prefix else name
-            if _is_excluded(rel, name, excludes, is_dir=True):
+            if _is_excluded(
+                rel, name, excludes, is_dir=True, default_excludes=default_excludes
+            ):
                 continue
             try:
                 st = _lstat_name(dir_fd, name)
