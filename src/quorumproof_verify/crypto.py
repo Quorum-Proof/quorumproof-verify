@@ -69,7 +69,7 @@ DEFAULT_VCS_EXCLUDES = frozenset(
         ".svn",
         "__pycache__",
         ".pytest_cache",
-        ".DS_Store",
+        ".DS_Store",  # a file, the others are folders
     }
 )
 DEFAULT_ROOT_ARTIFACT_FILES = frozenset(
