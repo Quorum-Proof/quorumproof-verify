@@ -674,23 +674,26 @@ def test_strict_verify_refuses_unlisted_files_in_places_create_leaves_out(
 def test_plain_verify_and_create_name_what_they_left_out(
     release_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for rel in ("__pycache__/a.pyc", ".git/config", "nested/__pycache__/b.pyc"):
+    left_out = [".DS_Store", ".git", ".hg", ".pytest_cache", ".svn", "__pycache__"]
+    for rel in (*HIDDEN_PLACES, "nested/__pycache__/b.pyc", "nested/.DS_Store"):
         (release_dir / rel).parent.mkdir(parents=True, exist_ok=True)
         (release_dir / rel).write_bytes(b"x")
 
     exit_code, report = invoke(capsys, "manifest", "create", str(release_dir))
     assert exit_code == 0
-    assert report["skipped_by_default"] == [".git", "__pycache__"]
-    assert "nested/__pycache__/b.pyc" in (release_dir / "MANIFEST.sha256").read_text(encoding="utf-8")
+    assert report["skipped_by_default"] == left_out
+    listed = crypto.parse_manifest((release_dir / "MANIFEST.sha256").read_bytes())
+    assert not set(HIDDEN_PLACES) & set(listed)
+    assert {"nested/__pycache__/b.pyc", "nested/.DS_Store"} <= set(listed)
 
     exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir))
     assert exit_code == 0
-    assert report["skipped_by_default"] == [".git", "__pycache__"]
+    assert report["skipped_by_default"] == left_out
     assert report["extra_files_count"] == 0
 
     exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir), "--exclude", ".git")
     assert exit_code == 0
-    assert report["skipped_by_default"] == ["__pycache__"]
+    assert report["skipped_by_default"] == [name for name in left_out if name != ".git"]
 
 
 def test_left_out_names_are_the_ones_the_walk_met(
