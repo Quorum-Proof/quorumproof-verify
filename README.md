@@ -72,6 +72,8 @@ quorumproof-verify manifest create ./dist-release --exclude "*.tmp" --json
 quorumproof-verify manifest verify ./dist-release --exclude "*.tmp" --strict --json
 ```
 
+`manifest create` leaves out `.git`, `.hg`, `.svn`, `__pycache__`, `.pytest_cache` and `.DS_Store` in the root and says so. With `--strict` or `--fail-on-extra`, `manifest verify` refuses every file that the manifest does not list, there too. Allow such a folder on purpose with `--exclude .git`.
+
 With the optional `[cryptography]` extra installed, you can sign `MANIFEST.sha256` into `MANIFEST.sig.json` with an unencrypted Ed25519 private key PEM and verify with the trusted public key:
 
 ```bash
