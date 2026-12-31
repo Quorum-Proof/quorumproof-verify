@@ -264,3 +264,53 @@ def test_security_and_robustness_edge_cases(tmp_path: Path) -> None:
     assert resp_lines[0]["error"]["code"] in (-32700, -32600)
     assert resp_lines[1]["error"]["code"] == -32600
     assert resp_lines[2] == {"jsonrpc": "2.0", "id": 11, "result": {}}
+
+
+def _serve(raw: bytes) -> dict:
+    out = io.StringIO()
+    assert serve_stdio(io.BytesIO(raw), out) == 0
+    return json.loads(out.getvalue())
+
+
+def test_verify_manifest_tool_counts_files_in_hidden_places(tmp_path: Path) -> None:
+    (tmp_path / "data.csv").write_text("a\n", encoding="utf-8")
+    assert cli_main(["manifest", "create", str(tmp_path), "--json"]) == 0
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "load.pyc").write_bytes(b"x")
+
+    def call(**arguments: object) -> dict:
+        reply = handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "verify_manifest_directory", "arguments": {"directory": str(tmp_path), **arguments}},
+        })
+        assert reply is not None
+        return reply["result"]["structuredContent"]
+
+    refused = call(fail_on_extra=True)
+    assert refused["status"] == "tamper"
+    assert refused["extra_files"] == ["__pycache__/load.pyc"]
+
+    noted = call()
+    assert noted["status"] == "pass"
+    assert noted["skipped_by_default"] == ["__pycache__"]
+
+
+def _reconcile_request(left: bytes, right: bytes) -> bytes:
+    return (
+        b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"reconcile_multiset_rows",'
+        b'"arguments":{"left_rows":[' + left + b'],"right_rows":[' + right + b"]}}}\n"
+    )
+
+
+def test_rows_with_a_repeated_name_are_refused_instead_of_matched() -> None:
+    reply = _serve(_reconcile_request(b'{"amount":5,"amount":10}', b'{"amount":777,"amount":10}'))
+    assert reply["error"]["code"] == -32700
+    assert "Duplicate JSON key" in reply["error"]["message"]
+
+
+def test_rows_that_are_not_utf8_are_refused_instead_of_matched() -> None:
+    reply = _serve(_reconcile_request('{"name":"André"}'.encode("latin-1"), '{"name":"Andrè"}'.encode("latin-1")))
+    assert reply["error"]["code"] == -32700
+    assert "UTF-8" in reply["error"]["message"]

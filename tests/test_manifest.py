@@ -590,7 +590,7 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(crypto, "_list_names", lambda _fd: ["MANIFEST.sha256", "manifest.sha256"])
         mp.setattr(crypto, "_lstat_name", lambda _fd, _name: fake_st)
-        found = crypto.walk_regular_files(
+        found, _ = crypto.walk_regular_files(
             99,
             extra_skip_relpaths=["MANIFEST.sha256"],
             skip_folded_inodes=[("manifest.sha256", (fake_st.st_dev, fake_st.st_ino))],
@@ -635,3 +635,101 @@ def test_manifest_spaces_nested_strict_symlink_envelope_collision_and_perms(
         required=(crypto.EVIDENCE, crypto.SIGNOFF),
     )
     assert list(tab_entries) == [crypto.EVIDENCE, crypto.SIGNOFF, "notes.txt"]
+
+
+HIDDEN_PLACES = [
+    ".git/hooks/post-checkout",
+    ".hg/hgrc",
+    ".svn/entries",
+    "__pycache__/load.cpython-312.pyc",
+    ".pytest_cache/README.md",
+    ".DS_Store",
+]
+
+
+@pytest.mark.parametrize("rel", HIDDEN_PLACES)
+@pytest.mark.parametrize("flag", ["--strict", "--fail-on-extra"])
+def test_strict_verify_refuses_unlisted_files_in_places_create_leaves_out(
+    release_dir: Path, capsys: pytest.CaptureFixture[str], rel: str, flag: str
+) -> None:
+    assert invoke(capsys, "manifest", "create", str(release_dir))[0] == 0
+    assert invoke(capsys, "manifest", "verify", str(release_dir), flag)[0] == 0
+
+    planted = release_dir / rel
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_bytes(b"not listed anywhere")
+
+    exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir), flag)
+    assert exit_code != 0
+    assert report["error"] == "MANIFEST_EXTRA_FILES"
+    assert rel in report["message"]
+    assert "--exclude" in report["message"]
+
+    top = rel.split("/")[0]
+    exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir), flag, "--exclude", top)
+    assert exit_code == 0
+    assert report["extra_files"] == []
+
+
+def test_plain_verify_and_create_name_what_they_left_out(
+    release_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    left_out = [".DS_Store", ".git", ".hg", ".pytest_cache", ".svn", "__pycache__"]
+    for rel in (*HIDDEN_PLACES, "nested/__pycache__/b.pyc", "nested/.DS_Store"):
+        (release_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (release_dir / rel).write_bytes(b"x")
+
+    exit_code, report = invoke(capsys, "manifest", "create", str(release_dir))
+    assert exit_code == 0
+    assert report["skipped_by_default"] == left_out
+    listed = crypto.parse_manifest((release_dir / "MANIFEST.sha256").read_bytes())
+    assert not set(HIDDEN_PLACES) & set(listed)
+    assert {"nested/__pycache__/b.pyc", "nested/.DS_Store"} <= set(listed)
+
+    exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir))
+    assert exit_code == 0
+    assert report["skipped_by_default"] == left_out
+    assert report["extra_files_count"] == 0
+
+    exit_code, report = invoke(capsys, "manifest", "verify", str(release_dir), "--exclude", ".git")
+    assert exit_code == 0
+    assert report["skipped_by_default"] == [name for name in left_out if name != ".git"]
+
+
+def test_left_out_names_are_the_ones_the_walk_met(
+    release_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_names = crypto._list_names
+
+    def list_then_change(dir_fd: int) -> list[str]:
+        names = list_names(dir_fd)
+        if "__pycache__" in names:
+            (release_dir / "__pycache__").rmdir()
+            (release_dir / ".git").mkdir()
+        return names
+
+    for command in ("create", "verify"):
+        (release_dir / "__pycache__").mkdir()
+        with monkeypatch.context() as patch:
+            patch.setattr(crypto, "_list_names", list_then_change)
+            exit_code, report = invoke(capsys, "manifest", command, str(release_dir))
+        assert exit_code == 0
+        assert report["skipped_by_default"] == ["__pycache__"]
+        (release_dir / ".git").rmdir()
+
+
+@pytest.mark.skipif(not HAS_CRYPTOGRAPHY, reason="requires cryptography")
+def test_strict_signed_verify_refuses_a_planted_hook(
+    release_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    private_key, public_key = _write_ed25519_keypair(tmp_path)
+    assert invoke(capsys, "manifest", "create", str(release_dir), "--sign-key", str(private_key))[0] == 0
+    hook = release_dir / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    exit_code, report = invoke(
+        capsys, "manifest", "verify", str(release_dir), "--pubkey", str(public_key), "--strict"
+    )
+    assert exit_code != 0
+    assert report["error"] == "MANIFEST_EXTRA_FILES"
