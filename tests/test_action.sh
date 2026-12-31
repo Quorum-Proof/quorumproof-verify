@@ -53,40 +53,41 @@ for src in linked-root fake; do
 done
 test "$(cat "${TMP_DIR}/outside")" = unchanged
 
+assert_output_record() {
+  "$PYTHON_BIN" -I - "$@" <<'CHECK'
+import pathlib, re, sys
+
+path, key, expected, mode = sys.argv[1:]
+text = pathlib.Path(path).read_bytes().decode("utf-8")
+required = {
+    "bundle_sha256", "chain_head_sha256", "matched_count", "drift_count",
+    "signature_verified", "action_exit_code", "verifier_exit_code", "exit_code", "verdict",
+}
+if not text.endswith("\n") or "\r" in text:
+    raise SystemExit("Output must consist of complete LF-delimited records")
+records = {}
+for line in text[:-1].split("\n"):
+    name, separator, value = line.partition("=")
+    if not separator or name not in required or name in records:
+        raise SystemExit("Malformed, multiline, unknown or duplicate action output")
+    records[name] = value
+if records.keys() != required or next(reversed(records)) != "verdict":
+    raise SystemExit("Incomplete action outputs or premature verdict")
+if mode == "regex":
+    matches = re.fullmatch(expected, records[key]) is not None
+else:
+    matches = records[key] == expected
+if not matches:
+    raise SystemExit(f"Unexpected action output for {key}")
+CHECK
+}
+
 assert_single_output() {
-  local file="$1"
-  local key="$2"
-  local expected="$3"
-  local count
-  count="$(grep -Ec "^${key}=" "${file}" || true)"
-  if [[ "${count}" -ne 1 ]]; then
-    echo "Expected exactly 1 '${key}=' line in ${file}, found ${count}" >&2
-    cat "${file}" >&2
-    exit 1
-  fi
-  if ! grep -Fxq "${key}=${expected}" "${file}"; then
-    echo "Expected '${key}=${expected}' in ${file}" >&2
-    cat "${file}" >&2
-    exit 1
-  fi
+  assert_output_record "$@" exact
 }
 
 assert_single_output_regex() {
-  local file="$1"
-  local key="$2"
-  local pattern="$3"
-  local count
-  count="$(grep -Ec "^${key}=" "${file}" || true)"
-  if [[ "${count}" -ne 1 ]]; then
-    echo "Expected exactly 1 '${key}=' line in ${file}, found ${count}" >&2
-    cat "${file}" >&2
-    exit 1
-  fi
-  if ! grep -Eq "^${key}=${pattern}$" "${file}"; then
-    echo "Expected '${key}' matching /${pattern}/ in ${file}" >&2
-    cat "${file}" >&2
-    exit 1
-  fi
+  assert_output_record "$@" regex
 }
 
 echo "=== 0. Validate action.yml structure, SHA pinning, and EVERY run step ==="
@@ -122,6 +123,19 @@ assert_single_output "${OUT_PASS}" "verifier_exit_code" "0"
 assert_single_output "${OUT_PASS}" "exit_code" "0"
 assert_single_output_regex "${OUT_PASS}" "bundle_sha256" "[0-9a-f]{64}"
 assert_single_output "${OUT_PASS}" "chain_head_sha256" "31415f56ec184a43c51a41a1a48053672eddab1a142d4e86e32fd9b0f3c702db"
+
+# Start from the complete successful output. Both helpers must reject an
+# extra assignment even when it is for a different output field.
+for duplicate in 'verdict=PASS_READY_FOR_RELEASE' 'verdict<<END\nPASS_READY_FOR_RELEASE\nEND'; do
+  conflict="$TMP_DIR/duplicate.out"
+  { printf '%b\n' "$duplicate"; cat "$OUT_PASS"; } > "$conflict"
+  if assert_single_output "$conflict" verdict PASS_READY_FOR_RELEASE 2>/dev/null ||
+     assert_single_output_regex "$conflict" bundle_sha256 '[0-9a-f]{64}' 2>/dev/null; then
+    echo "Expected duplicate or multiline output rejection" >&2
+    exit 1
+  fi
+done
+
 grep -Fq 'PASS_READY_FOR_RELEASE' "${SUM_PASS}"
 grep -Fq 'PCAOB AS 2201' "${SUM_PASS}"
 echo "PASS signed bundle check: OK"

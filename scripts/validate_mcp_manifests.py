@@ -26,7 +26,6 @@ COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*@[0-9a-f]{40}$")
 IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 UNSAFE_INPUT_INTERP_RE = re.compile(r"\$\{\{\s*(?:inputs|github\.event)\.")
-VOLUME_TEMPLATE_RE = re.compile(r"\{\{\s*([^}|]+)")
 YAML_BLOCK_HEADER_RE = re.compile(r"^[|>](?:[+-]|[1-9]|[+-][1-9]|[1-9][+-])?$")
 
 OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
@@ -294,6 +293,7 @@ def _parse_yaml_scalar(raw: str) -> Any:
             if idx < 0:
                 raise ManifestValidationError(f"Invalid YAML flow mapping entry: {item!r}")
             raw_key = item[:idx].strip(" \t")
+            _require(not re.match(r"\?(?:[ \t]|$)", raw_key), "Unsupported explicit YAML flow mapping key")
             _require(raw_key != "<<", "Unsupported YAML merge key '<<' in flow mapping")
             k = str(_parse_yaml_scalar(raw_key))
             _require(k not in out, f"Duplicate YAML flow mapping key: {k!r}")
@@ -312,12 +312,15 @@ def _parse_yaml_scalar(raw: str) -> Any:
         raise ManifestValidationError(f"Unsupported YAML anchor/alias/tag syntax: {s!r}")
     if s[0] in ("{", "[", "}", "]"):
         raise ManifestValidationError(f"Malformed YAML flow collection: {s!r}")
-    lower = s.lower()
-    if lower == "true":
+    # In a plain scalar a colon may be part of a URL or image tag, but it
+    # cannot precede separation whitespace or end a scalar.
+    if s[0] in ",#|>%@`" or re.match(r"[-?:](?:[ \t]|$)", s) or re.search(r":(?:[ \t]|$)", s):
+        raise ManifestValidationError(f"Invalid plain YAML scalar: {s!r}")
+    if s in ("true", "True", "TRUE"):
         return True
-    if lower == "false":
+    if s in ("false", "False", "FALSE"):
         return False
-    if lower in ("null", "~"):
+    if s in ("null", "Null", "NULL", "~"):
         return None
     if re.fullmatch(r"-?[0-9]+", s):
         return int(s)
@@ -469,6 +472,17 @@ def _parse_yaml_stdlib(text: str) -> Any:
             return _parse_yaml_scalar(flow_text), next_i
         return _parse_yaml_scalar(content), idx + 1
 
+    def _nested_value(idx: int, key_indent: int) -> tuple[Any, int]:
+        """A sequence may share its key's indent. A sibling key stays with its parent."""
+        next_idx = _next_meaningful(idx + 1)
+        if next_idx < n:
+            raw = raw_lines[next_idx]
+            indent = _measure_yaml_indent(raw, next_idx + 1)
+            content = _strip_yaml_comment(raw)[indent:]
+            if indent > key_indent or (indent == key_indent and (content == "-" or content.startswith("- "))):
+                return _parse_block(next_idx, indent)
+        return None, idx + 1
+
     def _parse_sequence(idx: int, seq_indent: int) -> tuple[list[Any], int]:
         items: list[Any] = []
         while True:
@@ -512,7 +526,7 @@ def _parse_yaml_stdlib(text: str) -> Any:
                         val = _parse_yaml_scalar(val_str)
                         idx += 1
                 else:
-                    val, idx = _parse_block(idx + 1, item_indent + 1)
+                    val, idx = _nested_value(idx, item_indent)
                 item_map[key] = val
                 next_idx = _next_meaningful(idx)
                 if next_idx < n:
@@ -580,27 +594,7 @@ def _parse_yaml_stdlib(text: str) -> Any:
                     val = _parse_yaml_scalar(val_str)
                     idx += 1
             else:
-                next_idx = _next_meaningful(idx + 1)
-                if next_idx < n:
-                    next_raw = raw_lines[next_idx]
-                    if _is_yaml_doc_marker(next_raw, "---") or _is_yaml_doc_marker(next_raw, "..."):
-                        val = None
-                        idx += 1
-                    else:
-                        next_indent = _measure_yaml_indent(next_raw, next_idx + 1)
-                        next_line = _strip_yaml_comment(next_raw)
-                        next_content = next_line[next_indent:]
-                        if next_indent > map_indent or (
-                            next_indent == map_indent
-                            and (next_content == "-" or next_content.startswith("- "))
-                        ):
-                            val, idx = _parse_block(next_idx, next_indent)
-                        else:
-                            val = None
-                            idx += 1
-                else:
-                    val = None
-                    idx += 1
+                val, idx = _nested_value(idx, map_indent)
             mapping[key] = val
         return mapping, idx
 
@@ -659,7 +653,7 @@ def _load_json(path: Path) -> Any:
         )
     except ManifestValidationError as exc:
         raise ManifestValidationError(f"{path}: {exc}") from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ManifestValidationError(f"{path}: invalid JSON: {exc}") from exc
 
 
@@ -775,17 +769,27 @@ def _walk_values_for_tokens(node: Any, forbidden: tuple[str, ...]) -> list[str]:
 
 
 def _collect_uses_refs(node: Any) -> list[str]:
+    """Read direct references from a jobs mapping or a composite action's steps."""
     refs: list[str] = []
-    if isinstance(node, Mapping):
-        if "uses" in node:
-            ref = node["uses"]
+
+    def collect(entry: Any) -> None:
+        if isinstance(entry, Mapping) and "uses" in entry:
+            ref = entry["uses"]
             _require(isinstance(ref, str) and bool(ref.strip()), f"Non-string uses value: {ref!r}")
             refs.append(ref.strip())
-        for val in node.values():
-            refs.extend(_collect_uses_refs(val))
-    elif isinstance(node, list):
-        for item in node:
-            refs.extend(_collect_uses_refs(item))
+
+    def collect_steps(steps: Any) -> None:
+        if isinstance(steps, list):
+            for step in steps:
+                collect(step)
+
+    if isinstance(node, Mapping):
+        for job in node.values():
+            collect(job)
+            if isinstance(job, Mapping):
+                collect_steps(job.get("steps"))
+    else:
+        collect_steps(node)
     return refs
 
 
@@ -922,6 +926,11 @@ def validate_official_server_json(path: Path, expect_packages: bool = True) -> N
             )
             if is_offline:
                 _require(transport["type"] == "stdio", f"{path}: offline packages require stdio")
+            elif transport["type"] in ("streamable-http", "sse"):
+                _require(
+                    _valid_https_endpoint(transport.get("url")),
+                    f"{path}: package transport url must be https with a valid host and port",
+                )
             reg_type = pkg.get("registryType")
             if reg_type == "pypi":
                 _require(
@@ -1247,21 +1256,25 @@ def _validate_publish_if_expression(pub_if: str, path: Path, *, dry_run_type: st
         return False
 
     explicit_status = validate_leaves(ast_root)
-    refs = ("refs/tags/v1", "refs/tags/1", "refs/heads/v1", "")
+    refs = ("refs/tags/v1", "refs/tags/V1", "refs/TaGs/V1", "refs/tags/1",
+            "refs/heads/v1", "refs/heads/V1", "")
     events = ("push", "workflow_dispatch", "other")
     dry_runs = ("true", "false", "", "other")
 
     for ref in refs:
-        if ref.startswith("refs/tags/"):
+        normalized_ref = ref.lower()
+        if normalized_ref.startswith("refs/tags/"):
             ref_type = "tag"
             ref_name = ref[len("refs/tags/") :]
-        elif ref.startswith("refs/heads/"):
+        elif normalized_ref.startswith("refs/heads/"):
             ref_type = "branch"
             ref_name = ref[len("refs/heads/") :]
         else:
             ref_type = ""
             ref_name = ref
-        is_v_tag = ref.startswith("refs/tags/v")
+        # Model Actions' case-insensitive predicate here. The release script
+        # independently enforces the literal tag spelling before publication.
+        is_v_tag = normalized_ref.startswith("refs/tags/v")
         for event in events:
             for dry_run in dry_runs:
                 env = {
@@ -1294,14 +1307,14 @@ def _validate_publish_if_expression(pub_if: str, path: Path, *, dry_run_type: st
 # These pins cover the decoded YAML script (UTF-8, LF, including its final LF).
 # Update a pin only after reviewing the corresponding workflow change.
 _RELEASE_SCRIPTS = {
-    "tag synchronization": "45cb43c6e214e2135d15ab44d50a683962582fbc3ec7a156333ad810e36aaf11",
+    "tag synchronization": "32d29e0adf7ccab9ecbe41adc7f407e6236d9a6263807dfe0e991e9342d474ea",
     "local manifest validation": "d7493b4ef7b6393d162e3dda8112a808002d3ac2b333f94f4637a7e15118580c",
     "cosign verification and extraction": "d11e2975bd087e51df84fe803338c55123c23c930e5c8ddd082e3af3a546a1b3",
     "publisher validation": "28ac36ba424de93637725228ca0dfe4be9e8554d7fc2b8f42919435dbc1bb7a6",
     "protected tag and CI": "0177f6050a67e2b16c7306275806f2e7e42eea7f8158c583662b7d682bbffebc",
     "artifact validation": "5e704f3af82f9c507a73006bd359de8d004a2995ea083f0658a340a0e7ad51eb",
     "OIDC login": "2d8eeb4aa2ad1ea3bdb82674f68aa0addbd8a407021224f4a16ab033ff7f3326",
-    "publication": "243f69daaf8b7eaf6099b4283f0467edbc0b26a706b31dfde31929da563c5284",
+    "publication": "fe125b9c964bb953c57d54d9ac8926b43d269c6f9645fb6f75cb6b6ce0534a4d",
 }
 _RELEASE_ACTIONS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -1339,6 +1352,7 @@ def _release_steps(job: Mapping[str, Any], name: str, size: int, path: Path) -> 
         _require("continue-on-error" not in step, f"{path}: {name} step {i} cannot set continue-on-error")
         if name != "validate" or i != 2:
             _require("if" not in step, f"{path}: {name} step {i} must be unconditional")
+        _require(isinstance(step.get("name"), str), f"{path}: {name} step {i} name must be a string")
         if name == "publish" and "uses" in step:
             action = step["uses"]
             _require(isinstance(action, str) and action.partition("@")[0] in
@@ -1351,6 +1365,7 @@ def _release_steps(job: Mapping[str, Any], name: str, size: int, path: Path) -> 
 def validate_oidc_workflow(path: Path) -> None:
     doc = parse_yaml_safe(path.read_bytes().decode("utf-8"))
     _require(isinstance(doc, dict), f"{path}: workflow root must be a YAML mapping")
+    _require(isinstance(doc.get("name"), str), f"{path}: workflow name must be a string")
     _require("defaults" not in doc, f"{path}: workflow defaults and working-directory cannot be overridden")
     _require("env" not in doc, f"{path}: workflow environment overrides are not allowed")
     triggers = doc.get("on")
@@ -1366,6 +1381,8 @@ def validate_oidc_workflow(path: Path) -> None:
              and dry.get("options") == ["true", "false"] and dry.get("required") is False
              and set(dry) <= {"type", "description", "options", "default", "required"},
              f"{path}: dry_run must be a string choice with a safe default")
+    _require("description" not in dry or isinstance(dry["description"], str),
+             f"{path}: dry_run description must be a string")
     _require(doc.get("permissions") == {"contents": "read"},
              f"{path}: only contents read is permitted, workflow-wide id-token is forbidden")
     _require(set(doc) == {"name", "on", "permissions", "jobs"}, f"{path}: unreviewed workflow fields")
@@ -1391,7 +1408,13 @@ def validate_oidc_workflow(path: Path) -> None:
             _require(set(perms) == {"contents"}, f"{path}: validate has disallowed permission scopes")
             _require(perms["contents"] == "read", f"{path}: validate must be read-only")
         elif name == "publish":
-            keys.update({"if", "needs"})
+            keys.update({"if", "needs", "concurrency"})
+            concurrency = job.get("concurrency")
+            _require(isinstance(concurrency, dict)
+                     and set(concurrency) == {"group", "cancel-in-progress"}
+                     and concurrency.get("group") == "qp-mcp-publish-${{ github.ref }}"
+                     and concurrency.get("cancel-in-progress") is False,
+                     f"{path}: publish concurrency must serialize releases per ref without cancellation")
             _require(job.get("permissions") == {"contents": "read", "id-token": "write"},
                      f"{path}: only publishing can request the OIDC permission")
         else:
@@ -1522,6 +1545,7 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
 
     instructions: list[tuple[str, str]] = []
     buf = ""
+    continuing = False
     while i < n:
         raw_line = raw_lines[i]
         i += 1
@@ -1532,7 +1556,8 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
         # Continuation removes the escaped newline, not the next line's
         # indentation. Two backslashes end a physical line literally.
         escapes = len(rstripped) - len(rstripped.rstrip("\\"))
-        if escapes == 1:
+        continuing = escapes == 1
+        if continuing:
             buf += rstripped[:-1]
             continue
         _require(escapes <= 2, "Ambiguous Dockerfile continuation")
@@ -1557,7 +1582,7 @@ def parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
                     break
             _require(closed, f"Unterminated Dockerfile heredoc {delim!r}")
 
-    _require(not buf, "Unterminated Dockerfile continuation")
+    _require(not continuing, "Unterminated Dockerfile continuation")
     return instructions
 
 
@@ -1916,14 +1941,34 @@ def _validate_dockerfile_entrypoint(raw_entrypoint: str | None, dockerfile: Path
             f"{dockerfile}: final runtime stage shell-form ENTRYPOINT must contain a non-empty command"
         )
     try:
-        tokens = shlex.split(ep_code, posix=True)
+        lexer = shlex.shlex(ep_code, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""  # _strip_dockerfile_shell_comment preserved literal hashes.
+        tokens = list(lexer)
     except ValueError as exc:
         raise ManifestValidationError(
             f"{dockerfile}: final runtime stage has malformed shell-form ENTRYPOINT {ep!r}"
         ) from exc
+    # An assignment or redirection may precede a command, but neither is
+    # itself an executable. Accept only simple literal command names here.
+    redirects = {"<", ">", ">>", "<>", ">|", ">&", "<&"}
+    i = 0
+    while i < len(tokens):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+            i += 1
+            continue
+        if tokens[i].isdigit() and i + 1 < len(tokens) and tokens[i + 1] in redirects:
+            i += 1
+        if tokens[i] not in redirects:
+            break
+        _require(
+            i + 1 < len(tokens) and tokens[i + 1] and not re.fullmatch(r"[<>&|;()]+", tokens[i + 1]),
+            f"{dockerfile}: malformed ENTRYPOINT redirection",
+        )
+        i += 2
     _require(
-        len(tokens) >= 1 and bool(tokens[0].strip(" \t;&|()")),
-        f"{dockerfile}: final runtime stage shell-form ENTRYPOINT must contain a non-empty command",
+        i < len(tokens) and bool(re.fullmatch(r"[A-Za-z0-9_./+-]+", tokens[i])),
+        f"{dockerfile}: final runtime stage shell-form ENTRYPOINT must contain an executable command",
     )
 
 
@@ -2031,7 +2076,19 @@ _DOCKER_REVIEWED_SOURCE = {
 }
 
 
-def validate_docker_server_yaml(server_yaml: Path) -> None:
+# Canonical JSON of the tool declarations extracted from each reviewed build
+# source. Implementation changes can retain the same declared tool interface.
+_REVIEWED_TOOL_SCHEMAS = {
+    "ed43fe5d20cef2bb41b2557757e3d208ed45b094": "970006c59fe92e5b7411871dc837b4681e224441d4541f23c674ca34ee00301a",
+}
+
+
+def _schema_digest(tools: list[dict[str, Any]]) -> str:
+    encoded = json.dumps(tools, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def validate_docker_server_yaml(server_yaml: Path) -> str:
     doc = parse_yaml_safe(server_yaml.read_bytes().decode("utf-8"))
     _require(isinstance(doc, dict), f"{server_yaml}: root must be a YAML mapping")
     _require(doc.get("name") == "quorumproof-verify", f"{server_yaml}: name must be 'quorumproof-verify'")
@@ -2074,28 +2131,28 @@ def validate_docker_server_yaml(server_yaml: Path) -> None:
         f"{server_yaml}: missing config.description",
     )
 
-    # Reject unconditional volume mounts backed by optional or empty-default parameters.
-    volumes = run_cfg.get("volumes")
-    if volumes is not None:
-        _require(isinstance(volumes, list), f"{server_yaml}: run.volumes must be a list")
-        params = config.get("parameters") if isinstance(config.get("parameters"), Mapping) else {}
-        props = params.get("properties") if isinstance(params.get("properties"), Mapping) else {}
-        required_params = set(params.get("required") or []) if isinstance(params.get("required"), list) else set()
-        for vol in volumes:
-            _require(isinstance(vol, str) and bool(vol.strip()), f"{server_yaml}: invalid volume entry {vol!r}")
-            for match in VOLUME_TEMPLATE_RE.finditer(vol):
-                param_expr = match.group(1).strip()
-                param_name = param_expr.split(".")[-1]
-                prop_def = props.get(param_name) if isinstance(props, Mapping) else None
-                _require(
-                    param_name in required_params,
-                    f"{server_yaml}: unconditional volume parameter {param_name!r} must be required",
-                )
-                if isinstance(prop_def, Mapping) and "default" in prop_def:
-                    _require(
-                        isinstance(prop_def["default"], str) and bool(prop_def["default"].strip()),
-                        f"{server_yaml}: volume parameter {param_name!r} cannot have empty default",
-                    )
+    # Optional single bind mount. The operator supplies its source explicitly.
+    # Matching the entire spec rules out extra mounts, modes and template filters.
+    volumes = run_cfg.get("volumes", [])
+    _require(isinstance(volumes, list), f"{server_yaml}: run.volumes must be a list")
+    if volumes:
+        _require(
+            volumes == ["{{quorumproof-verify.evidence_dir}}:/workspace/evidence:ro"],
+            f"{server_yaml}: only the read-only evidence volume is allowed",
+        )
+        params = config.get("parameters")
+        _require(
+            isinstance(params, Mapping) and params.get("type") == "object"
+            and isinstance(params.get("required"), list) and "evidence_dir" in params["required"],
+            f"{server_yaml}: volume parameter evidence_dir must be required",
+        )
+        props = params.get("properties")
+        source_param = props.get("evidence_dir") if isinstance(props, Mapping) else None
+        _require(
+            isinstance(source_param, Mapping) and source_param.get("type") == "string"
+            and "default" not in source_param,
+            f"{server_yaml}: volume parameter evidence_dir must be a string without a default",
+        )
 
     _require(commit in _DOCKER_REVIEWED_SOURCE, f"{server_yaml}: source.commit is not a reviewed revision")
     dockerfile = server_yaml.with_name("Dockerfile")
@@ -2104,6 +2161,7 @@ def validate_docker_server_yaml(server_yaml: Path) -> None:
     raw = dockerfile.read_bytes().replace(b"\r\n", b"\n")
     _require(b"\r" not in raw and hashlib.sha256(raw).hexdigest() == _DOCKER_REVIEWED_SOURCE[commit],
              f"{server_yaml}: Dockerfile does not match the reviewed source.commit")
+    return commit
 
 
 def validate_action_yml(action_yml: Path) -> None:
@@ -2115,17 +2173,6 @@ def validate_action_yml(action_yml: Path) -> None:
 
     outputs = doc.get("outputs")
     _require(isinstance(outputs, dict), f"{action_yml}: outputs must be a mapping")
-    for out_key in (
-        "bundle_sha256",
-        "matched_count",
-        "drift_count",
-        "verdict",
-        "action_exit_code",
-        "verifier_exit_code",
-        "exit_code",
-    ):
-        _require(out_key in outputs, f"{action_yml}: missing required output {out_key!r}")
-
     runs = doc.get("runs")
     _require(isinstance(runs, dict) and runs.get("using") == "composite", f"{action_yml}: runs.using must be 'composite'")
     steps = runs.get("steps")
@@ -2145,6 +2192,19 @@ def validate_action_yml(action_yml: Path) -> None:
                 not UNSAFE_INPUT_INTERP_RE.search(run_script),
                 f"{action_yml}: step {idx} ({step.get('name', 'unnamed')}) interpolates untrusted inputs directly in shell run block",
             )
+
+    verify_steps = [step for step in steps if step.get("id") == "verify"]
+    _require(len(verify_steps) == 1 and isinstance(verify_steps[0].get("run"), str)
+             and verify_steps[0]["run"].strip(), f"{action_yml}: expected exactly one verify step")
+    expected_outputs = {
+        "bundle_sha256", "chain_head_sha256", "matched_count", "drift_count", "verdict",
+        "signature_verified", "action_exit_code", "verifier_exit_code", "exit_code",
+    }
+    for key in sorted(expected_outputs):
+        output = outputs.get(key)
+        _require(isinstance(output, dict)
+                 and output.get("value") == "${{ steps.verify.outputs." + key + " }}",
+                 f"{action_yml}: output {key!r} must reference the matching verify step output")
 
 
 # ---------------------------------------------------------------------------
@@ -2222,18 +2282,30 @@ def _extract_mcp_server_tools_static(mcp_server_py: Path) -> list[dict[str, Any]
         constants[name] = _eval_static_ast_node(value, constants, mcp_server_py)
 
     resolve("TOOLS", len(source.splitlines()) + 1)
-    # The sole runtime use is a literal response to tools/list. Do not
-    # interpret Python calls, aliases or mutations as declarative data.
-    for ret in ast.walk(tree):
-        if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Dict):
-            for key, result in zip(ret.value.keys, ret.value.values):
-                if isinstance(key, ast.Constant) and key.value == "result" and isinstance(result, ast.Dict):
-                    for subkey, value in zip(result.keys, result.values):
-                        if isinstance(subkey, ast.Constant) and subkey.value == "tools" and isinstance(value, ast.Name) and value.id == "TOOLS":
-                            permitted.add(value)
+    # Accept only the direct response in the module-level handler. A nested
+    # function, parameter or unrelated return cannot stand in for the catalog.
+    handlers = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == "handle_message"]
+    _require(len(handlers) == 1, f"{mcp_server_py}: expected one handle_message function")
+    handler = handlers[0]
+    _require(not handler.decorator_list, f"{mcp_server_py}: unexpected handler wrapper")
+    expected = ast.parse(
+        'if method == "tools/list":\n'
+        '    return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}'
+    ).body[0]
+    branches = [
+        stmt for stmt in handler.body if isinstance(stmt, ast.If)
+        and any(isinstance(node, ast.Constant) and node.value == "tools/list" for node in ast.walk(stmt.test))
+    ]
+    _require(len(branches) == 1 and ast.dump(branches[0]) == ast.dump(expected),
+             f"{mcp_server_py}: missing or ambiguous tools/list response")
+    permitted.update(n for n in ast.walk(branches[0]) if isinstance(n, ast.Name) and n.id == "TOOLS")
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in constants:
             _require(node in permitted, f"{mcp_server_py}: non-declarative reference to {node.id}")
+        elif isinstance(node, ast.arg):
+            _require(node.arg not in constants, f"{mcp_server_py}: shadowed declaration {node.arg}")
+        elif isinstance(node, ast.ExceptHandler):
+            _require(node.name not in constants, f"{mcp_server_py}: shadowed exception binding")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             _require(node.name not in constants, f"{mcp_server_py}: redefined {node.name}")
         elif isinstance(node, ast.alias):
@@ -2251,7 +2323,7 @@ def _extract_mcp_server_tools_static(mcp_server_py: Path) -> list[dict[str, Any]
 
 def validate_docker_mcp_catalog(repo_root: Path) -> None:
     docker_dir = repo_root / "deploy" / "docker-mcp"
-    validate_docker_server_yaml(docker_dir / "server.yaml")
+    commit = validate_docker_server_yaml(docker_dir / "server.yaml")
     validate_dockerfile_hardening(docker_dir / "Dockerfile")
 
     tools_json = docker_dir / "tools.json"
@@ -2291,6 +2363,9 @@ def validate_docker_mcp_catalog(repo_root: Path) -> None:
             kind = spec.get("type")
             _require(kind in ("integer", "number", "boolean", "string", "array", "object")
                      and arg["type"] == kind, f"{context}: incompatible type for {arg['name']}")
+
+    _require(_REVIEWED_TOOL_SCHEMAS.get(commit) == _schema_digest(mcp_tools),
+             f"{tools_json}: tool schema differs from the reviewed source.commit")
 
 
 def _check_readme_marker(readme: str) -> None:

@@ -145,7 +145,7 @@ jobs:
               repository, _tag, digest = parse_oci_reference(ref)
               if digest is not None:
                   raise ValueError(
-                      f"Refusing to rewrite digest-qualified OCI reference {ref!r} from Git tag; update digest explicitly"
+                      f"Automatic Git tag synchronization does not support digest-qualified OCI references ({ref!r})"
                   )
               if not OCI_TAG_RE.fullmatch(new_tag):
                   raise ValueError(f"Release version {new_tag!r} is not a valid OCI tag")
@@ -365,6 +365,9 @@ jobs:
           exit 1
 
   publish:
+    concurrency:
+      group: qp-mcp-publish-${{ github.ref }}
+      cancel-in-progress: false
     needs: [validate, release-check]
     if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'false')) }}
     runs-on: ubuntu-latest
@@ -437,6 +440,38 @@ jobs:
           VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
         run: |
           set -euo pipefail
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          manifest=validated-manifest/server.json
+          version="${GITHUB_REF#refs/tags/v}"
+          jq -e --arg version "$version" '
+            .name == "io.github.Quorum-Proof/quorumproof-verify" and .version == $version
+          ' "$manifest" >/dev/null
+          endpoint="$(jq -er '"https://registry.modelcontextprotocol.io/v0.1/servers/" + (.name | @uri) + "/versions/" + (.version | @uri)' "$manifest")"
+
+          # A rerun must distinguish an existing identical version from a conflicting one.
+          # Require a structured missing-version response before the single submission.
+          read_version() {
+            unset GH_TOKEN
+            local response status body
+            response="$(curl --disable --silent --show-error --proto '=https' --connect-timeout 5 --max-time 15 \
+              --max-filesize 2097152 --header 'Accept: application/json' --header 'Cache-Control: no-cache' \
+              --write-out '\n%{http_code}' "$endpoint")" || exit 1
+            status="${response##*$'\n'}"
+            body="${response%$'\n'*}"
+            case "$status" in
+              200)
+                jq -se --slurpfile expected "$manifest" '
+                  length == 1 and ($expected | length) == 1 and .[0].server == $expected[0]
+                ' <<< "$body" >/dev/null || { echo "Published manifest does not match validated input" >&2; exit 1; }
+                printf 'present' ;;
+              404)
+                jq -se 'length == 1 and .[0].status == 404' <<< "$body" >/dev/null || exit 1
+                printf 'absent' ;;
+              *) echo "Registry lookup failed (HTTP $status)" >&2; exit 1 ;;
+            esac
+          }
+          before="$(read_version)"
           # Resolve the live reference, peeling annotated tags to the exact release commit.
           [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}")"
@@ -452,6 +487,19 @@ jobs:
           done
           unset GH_TOKEN
           [[ "$kind" == commit && "$sha" == "$GITHUB_SHA" ]] || exit 1
-          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          if [[ "$before" == present ]]; then
+            echo "Exact manifest already published"
+            exit 0
+          fi
+          [[ "$before" == absent ]] || exit 1
           printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
           ./mcp-publisher publish validated-manifest/server.json
+          # Retry readback only. Never resubmit after an ambiguous result.
+          for delay in 0 3 6; do
+            if [[ "$delay" != 0 ]]; then sleep "$delay"; fi
+            after="$(read_version)"
+            if [[ "$after" == present ]]; then exit 0; fi
+          done
+          echo "Registry did not confirm publication. Check the version before retrying." >&2
+          exit 1

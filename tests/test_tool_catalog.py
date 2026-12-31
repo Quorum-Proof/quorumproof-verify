@@ -14,6 +14,9 @@ sys.modules[spec.name] = rules
 spec.loader.exec_module(rules)
 
 
+HANDLER = '\ndef handle_message(msg):\n    method = msg.get("method")\n    req_id = msg.get("id")\n    if method == "tools/list":\n        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}\n'
+
+
 @pytest.mark.parametrize("extra", [
     "TOOLS += []",
     "TOOLS[0]['name'] = 'other'",
@@ -27,7 +30,7 @@ spec.loader.exec_module(rules)
 ])
 def test_catalog_requires_immutable_declarations(tmp_path, extra):
     src = tmp_path / "module.py"
-    src.write_text("T = {'name':'demo'}\nTOOLS = [T]\n" + extra + "\n")
+    src.write_text("T = {'name':'demo'}\nTOOLS = [T]\n" + extra + HANDLER)
     with pytest.raises(rules.ManifestValidationError):
         rules._extract_mcp_server_tools_static(src)
 
@@ -40,7 +43,7 @@ def test_dynamic_replacement_does_not_reuse_the_previous_value(tmp_path):
 
 
 @pytest.fixture
-def catalog(tmp_path):
+def catalog(tmp_path, monkeypatch):
     docker = tmp_path / "deploy/docker-mcp"
     src = tmp_path / "src/quorumproof_verify"
     docker.mkdir(parents=True)
@@ -53,7 +56,9 @@ def catalog(tmp_path):
         tools = [{"name": n, "description": description, "arguments": args} for n in names]
         decls = [{"name": n, "inputSchema": schema} for n in names]
         (docker / "tools.json").write_text(json.dumps(tools))
-        (src / "mcp_server.py").write_text("TOOLS = " + repr(decls) + "\n")
+        (src / "mcp_server.py").write_text("TOOLS = " + repr(decls) + HANDLER)
+        commit = rules.validate_docker_server_yaml(docker / "server.yaml")
+        monkeypatch.setitem(rules._REVIEWED_TOOL_SCHEMAS, commit, rules._schema_digest(decls))
         rules.validate_docker_mcp_catalog(tmp_path)
     return write
 
@@ -91,3 +96,45 @@ def test_local_verifier_only_advertises_stdio_packages():
     data = json.loads((ROOT / "server.json").read_text())
     assert "remotes" not in data
     assert data["packages"] and all(p["transport"]["type"] == "stdio" for p in data["packages"])
+
+
+@pytest.mark.parametrize("handler", [
+    "",
+    HANDLER.replace("handle_message(msg)", "handle_message(msg, TOOLS)"),
+    HANDLER.replace("handle_message(msg)", "different(msg)"),
+    HANDLER.replace('"tools": TOOLS', '"tools": []'),
+    HANDLER + HANDLER,
+    HANDLER.replace('    if method ==', '    if method == "tools/list":\n        return {}\n    if method =='),
+])
+def test_requires_unambiguous_module_catalog_response(tmp_path, handler):
+    module = tmp_path / "server.py"
+    module.write_text("TOOLS = [{'name': 'fixture'}]\n" + handler, encoding="utf-8")
+    with pytest.raises(rules.ManifestValidationError):
+        rules._extract_mcp_server_tools_static(module)
+
+
+def test_catalog_binding_checks_reviewed_schema_even_when_directory_agrees(catalog, tmp_path):
+    catalog({"type": "object", "properties": {"limit": {"type": "integer"}}}, [ARG])
+    # Both local files agree with one another, but no longer match the reviewed revision.
+    for path in ("src/quorumproof_verify/mcp_server.py", "deploy/docker-mcp/tools.json"):
+        p = tmp_path / path
+        p.write_text(p.read_text().replace("integer", "string"))
+    with pytest.raises(rules.ManifestValidationError, match="reviewed source.commit"):
+        rules.validate_docker_mcp_catalog(tmp_path)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    value: ${{ steps.verify.outputs.verdict }}", "    value: ''"),
+    ("    value: ${{ steps.verify.outputs.verdict }}", "    value: ${{ steps.install.outputs.verdict }}"),
+    ("    value: ${{ steps.verify.outputs.verdict }}", "    value: ${{ steps.verify.outputs.exit_code }}"),
+    ("    value: ${{ steps.verify.outputs.verdict }}", ""),
+    ("      id: verify", "      id: other"),
+    ("      id: install", "      id: verify"),
+])
+def test_action_outputs_have_a_real_source(tmp_path, old, new):
+    original = (ROOT / "action.yml").read_text(encoding="utf-8")
+    assert original.count(old) == 1
+    p = tmp_path / "action.yml"
+    p.write_text(original.replace(old, new), encoding="utf-8")
+    with pytest.raises(rules.ManifestValidationError, match="output|verify step"):
+        rules.validate_action_yml(p)

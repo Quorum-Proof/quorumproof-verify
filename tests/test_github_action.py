@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -64,9 +65,11 @@ def _parse_github_outputs(out_text: str) -> dict[str, str]:
     assert "\r" not in out_text and out_text.endswith("\n")
     parsed: dict[str, str] = {}
     for line in out_text.split("\n"):
-        if "=" in line:
-            key, value = line.split("=", 1)
-            parsed[key] = value
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        assert sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key), "invalid single-line output record"
+        parsed[key] = value
     return parsed
 
 
@@ -217,8 +220,12 @@ def test_isolated_mode_ignores_checkout_local_shadow_modules(tmp_path: Path) -> 
     assert "SHADOWED_" not in isolated.stderr
 
 
-def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch) -> None:
+def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch, capsys) -> None:
+    import quorumproof_verify.cli as qp_cli
+
     runner = _load_runner()
+    verify = Mock(side_effect=AssertionError("verification ran on invalid input"))
+    monkeypatch.setattr(qp_cli, "verify_bundle_snapshot", verify)
     assert runner._parse_bool(None, default=True) is True
     assert runner._parse_bool("", default=True) is True
     assert runner._parse_bool(None, default=False) is False
@@ -245,6 +252,11 @@ def test_parse_bool_strict_validation_and_defaults(tmp_path: Path, monkeypatch) 
             ]
         )
         assert rc == 3
+        verify.assert_not_called()
+        diagnostic = json.loads(capsys.readouterr().out)
+        assert diagnostic["error"] == "INVALID_BOOLEAN_INPUT"
+        assert "QP_FAIL_ON_HOLD" in diagnostic["message"]
+        assert ("whitespace-only" if not bad_flag.strip() else "Invalid boolean value") in diagnostic["message"]
         out_text = out_file.read_bytes().decode("utf-8")
         _assert_unique_output(out_text, "verdict", "TAMPER_OR_INVALID")
         _assert_unique_output(out_text, "action_exit_code", "3")
@@ -985,7 +997,7 @@ def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, ca
     runner = _load_runner()
     out, summary = tmp_path / "out", tmp_path / "summary"
     for name, path in [("GITHUB_OUTPUT", out), ("GITHUB_STEP_SUMMARY", summary)]:
-        path.write_bytes(b"previous\n")
+        path.write_bytes(b"previous=keep\n")
         monkeypatch.setenv(name, str(path))
     if failure == "outputs":
         append = runner._write_text_append
@@ -1012,9 +1024,10 @@ def test_failure_replaces_success_in_both_action_files(tmp_path, monkeypatch, ca
         assert json.loads(captured.out)["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
     for path in [out, summary]:
         text = path.read_bytes().decode("utf-8")
-        assert text.startswith("previous\n")
+        assert text.startswith("previous=keep\n")
         assert "TAMPER_OR_INVALID" in text
     parsed_out = _parse_github_outputs(out.read_bytes().decode("utf-8"))
+    assert parsed_out["previous"] == "keep"
     assert parsed_out["verdict"] == "TAMPER_OR_INVALID"
     assert parsed_out["action_exit_code"] == "3"
     assert parsed_out["verifier_exit_code"] == "3"
@@ -1218,14 +1231,15 @@ def test_file_close_errors_prevent_stdout_success_and_classify_destination(
         assert "STEP_SUMMARY_WRITE_FAILED" in summary.read_text(encoding="utf-8")
     else:
         assert "GITHUB_OUTPUT_WRITE_FAILED" in summary.read_text(encoding="utf-8")
-        if target == "outputs":
-            parsed = _parse_github_outputs(out.read_bytes().decode("utf-8"))
-            assert parsed["previous"] == "1"
-            assert parsed["verdict"] == "TAMPER_OR_INVALID"
-            assert parsed["action_exit_code"] == "3"
-            assert parsed["exit_code"] == "3"
-        else:
+        if target == "outputs_persistent":
             assert "Could not publish GITHUB_OUTPUT" in report["message"]
+        recovered = out.read_bytes().decode("utf-8")
+        assert recovered.startswith("previous=1\n")
+        parsed = _parse_github_outputs(recovered)
+        assert parsed["previous"] == "1"
+        assert parsed["verdict"] == "TAMPER_OR_INVALID"
+        assert parsed["signature_verified"] == "false"
+        assert parsed["action_exit_code"] == parsed["verifier_exit_code"] == parsed["exit_code"] == "3"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink, FIFO, and 0600 mode checks")
@@ -1284,6 +1298,11 @@ def test_publication_rejects_symlinks_nonregular_and_creates_0600(tmp_path, monk
     assert rc_alias == 3
     assert rep_alias["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
     assert "INTEGRITY_OK_UNSIGNED" not in captured_alias.out
+    alias_text = aliased.read_bytes().decode("utf-8")
+    assert "INTEGRITY_OK_UNSIGNED" not in alias_text and "PASS_READY_FOR_RELEASE" not in alias_text
+    parsed = _parse_github_outputs(alias_text)
+    assert parsed["verdict"] == "TAMPER_OR_INVALID"
+    assert parsed["action_exit_code"] == parsed["verifier_exit_code"] == parsed["exit_code"] == "3"
 
 
 def test_open_publication_fd_windows_nofollow_fallback_rejects_symlinks(tmp_path, monkeypatch):
@@ -1460,3 +1479,123 @@ def test_step_summary_enforces_utf8_byte_budget_and_existing_content(tmp_path, m
             checks=bad_tail,
             max_bytes=1200,
         )
+
+
+def test_short_writes_are_retried_and_nonprogress_is_an_error():
+    runner = _load_runner()
+    received = bytearray()
+    stream = Mock()
+
+    def short(data):
+        chunk = data[:3]
+        received.extend(chunk)
+        return len(chunk)
+
+    stream.write.side_effect = short
+    runner._write_text_append(stream, b"one=1\ntwo=2\n")
+    assert bytes(received) == b"one=1\ntwo=2\n"
+    stream.flush.assert_called_once()
+    for empty in (0, None):
+        stream.write.side_effect = [empty]
+        with pytest.raises(OSError, match="progress"):
+            runner._write_text_append(stream, b"one=1\n")
+
+
+@pytest.mark.parametrize("prefix_size", [3, 17, 81])
+def test_interrupted_short_output_write_cannot_commit_pass(
+    tmp_path, monkeypatch, prefix_size
+):
+    runner = _load_runner()
+    out = tmp_path / "output"
+    out.write_bytes(b"previous=keep\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    real_open = runner._open_publication_stream
+    partials = []
+
+    def interrupt_first(path):
+        stream = real_open(path)
+        if not partials:
+            proxy = Mock(wraps=stream)
+
+            def interrupt(data):
+                if partials:
+                    raise OSError("write interrupted after prefix")
+                partials.append(bytes(data[:prefix_size]))
+                return stream.write(data[:prefix_size])
+
+            proxy.write.side_effect = interrupt
+            return proxy
+        return stream
+
+    monkeypatch.setattr(runner, "_open_publication_stream", interrupt_first)
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    assert rc == 3 and report["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
+    assert len(partials) == 1 and b"verdict=" not in partials[0]
+    text = out.read_bytes().decode("utf-8")
+    assert text.startswith("previous=keep\n") and "INTEGRITY_OK_UNSIGNED" not in text
+    parsed = _parse_github_outputs(text)
+    assert parsed["previous"] == "keep"
+    assert parsed["verdict"] == "TAMPER_OR_INVALID"
+    assert parsed["exit_code"] == parsed["action_exit_code"] == parsed["verifier_exit_code"] == "3"
+    assert text.endswith("verdict=TAMPER_OR_INVALID\n")
+
+
+def test_failure_summary_escapes_controls_and_unpaired_surrogates(tmp_path, monkeypatch):
+    runner = _load_runner()
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    message = "format\u202e zero\u200b unpaired\ud800"
+    rc, result = runner._emit_result(
+        bundle_dir=tmp_path, verdict="TAMPER_OR_INVALID", bundle_sha256="",
+        chain_head_sha256="", matched_count=0, drift_count=0, signature_verified=False,
+        action_exit_code=3, verifier_exit_code=3, llm_calls_in_verdict_path=None,
+        error_code="INVALID_ARGUMENTS", error_message=message, checks=[],
+    )
+    assert rc == 3 and result["error"] == "INVALID_ARGUMENTS"
+    assert r"format\u202e zero\u200b unpaired\ud800" in summary.read_bytes().decode("utf-8")
+
+
+def test_correction_fits_when_summary_near_capacity(tmp_path, monkeypatch):
+    runner = _load_runner()
+    summary = tmp_path / "summary"
+    out = tmp_path / "output"
+    prefix = b"p" * (runner.MAX_STEP_SUMMARY_BYTES - 1450)
+    summary.write_bytes(prefix)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    real_write = runner._write_text_append
+
+    def fail_output(stream, data):
+        if Path(stream.name) == out and b"INTEGRITY_OK_UNSIGNED" in data:
+            raise OSError("simulated failure" * 300)
+        real_write(stream, data)
+
+    monkeypatch.setattr(runner, "_write_text_append", fail_output)
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    assert rc == 3 and report["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
+    raw = summary.read_bytes()
+    assert raw.startswith(prefix) and len(raw) <= runner.MAX_STEP_SUMMARY_BYTES
+    correction = raw[len(prefix):].decode("utf-8").split("INTEGRITY_OK_UNSIGNED", 1)
+    assert len(correction) == 2
+    assert "TAMPER_OR_INVALID" in correction[1] and "GITHUB_OUTPUT_WRITE_FAILED" in correction[1]
+    assert "Could not publish GITHUB_STEP_SUMMARY" not in report["message"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX hard-linked summary and output files")
+def test_hard_linked_destinations_receive_only_failure_outputs(tmp_path, monkeypatch):
+    runner = _load_runner()
+    out, summary = tmp_path / "out", tmp_path / "summary"
+    out.write_bytes(b"previous=keep\n")
+    os.link(out, summary)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    rc, report = runner.run_verification(FIXTURES / "pass_bundle", allow_unsigned=True)
+    assert rc == 3 and report["error"] == "GITHUB_OUTPUT_WRITE_FAILED"
+    text = out.read_bytes().decode("utf-8")
+    parsed = _parse_github_outputs(text)
+    assert parsed["previous"] == "keep"
+    assert parsed["verdict"] == "TAMPER_OR_INVALID"
+    assert parsed["action_exit_code"] == "3"
+    assert "INTEGRITY_OK_UNSIGNED" not in text and "##" not in text

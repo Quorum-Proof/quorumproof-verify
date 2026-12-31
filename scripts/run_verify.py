@@ -29,6 +29,8 @@ _BACKTICK_RUN_RE = re.compile(r"`+")
 _REQUIRED_CHECK_STR_FIELDS = ("check_id", "invoice_or_order")
 _REQUIRED_CHECK_INT_FIELDS = ("expected_cents", "actual_cents", "delta_cents")
 MAX_STEP_SUMMARY_BYTES = 1024 * 1024
+# A final, bounded correction must fit even if the full diagnostic does not.
+_FAILURE_NOTICE_BYTES = 256
 
 
 def _expand_input_path(raw: str, *, name: str) -> Path:
@@ -233,8 +235,12 @@ def _sanitize_single_line(raw: Any) -> str:
 
 
 def _write_text_append(stream, data: bytes) -> None:
-    if stream.write(data) != len(data):
-        raise OSError("short append")
+    pending = memoryview(data)
+    while pending:
+        written = stream.write(pending)
+        if not written or written < 0 or written > len(pending):
+            raise OSError("append made no progress")
+        pending = pending[written:]
     stream.flush()
 
 
@@ -356,7 +362,9 @@ def _append_locked(stream, data: bytes, *, max_total_bytes: int | None = None) -
 
 
 @contextmanager
-def _publication(path: str | None, content: str):
+def _publication(
+    path: str | None, content: str, *, retry_of: tuple[os.stat_result, bytes] | None = None,
+):
     """Open, lock, and append to a shared GitHub destination without truncating concurrent writes."""
     if not path:
         yield
@@ -364,6 +372,21 @@ def _publication(path: str | None, content: str):
     data = content.encode("utf-8")
     stream = _open_publication_stream(path)
     try:
+        if retry_of is not None:
+            # A short write can end inside a key. A bare key on its own line
+            # prevents the runner from parsing subsequent failure overrides.
+            # Only complete our own prefix on the same inode, never truncate.
+            before, attempted = retry_of
+            current = os.fstat(stream.fileno())
+            length = current.st_size - before.st_size
+            if os.path.samestat(before, current) and 0 < length < len(attempted):
+                stream.seek(before.st_size)
+                prefix = stream.read(length)
+                if prefix == attempted[:length]:
+                    fragment = prefix.rsplit(b"\n", 1)[-1]
+                    if fragment and b"=" not in fragment:
+                        stream.seek(0, os.SEEK_END)
+                        _write_text_append(stream, b"=\n")
         _append_locked(stream, data)
         yield
     except BaseException:
@@ -387,7 +410,6 @@ def _build_outputs(
     verifier_exit_code: int,
 ) -> dict[str, str]:
     return {
-        "verdict": verdict,
         "bundle_sha256": bundle_sha256,
         "chain_head_sha256": chain_head_sha256,
         "matched_count": str(matched_count),
@@ -396,6 +418,8 @@ def _build_outputs(
         "action_exit_code": str(action_exit_code),
         "verifier_exit_code": str(verifier_exit_code),
         "exit_code": str(action_exit_code),
+        # The verdict commits the record. Never publish PASS before its metadata.
+        "verdict": verdict,
     }
 
 
@@ -437,7 +461,9 @@ def _md_cell(raw: Any) -> str:
 
 def _md_code_span(raw: Any) -> str:
     """Render arbitrary text inside a safely delimited CommonMark inline code span."""
-    text = _sanitize_single_line(raw)
+    # Escape invisible formatting controls and unpaired surrogates before
+    # measuring UTF-8 length. Keep backticks for the CommonMark fence below.
+    text = json.dumps(_sanitize_single_line(raw), ensure_ascii=True)[1:-1]
     if not text:
         return "`(none)`"
     max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)), default=0)
@@ -604,7 +630,9 @@ def _render_step_summary(
     return result
 
 
-def _publish_step_summary(summary_path: str, summary_kwargs: Mapping[str, Any]) -> None:
+def _publish_step_summary(
+    summary_path: str, summary_kwargs: Mapping[str, Any], *, correction: bool = False
+) -> None:
     stream = _open_publication_stream(summary_path)
     try:
         st = os.fstat(stream.fileno())
@@ -614,7 +642,18 @@ def _publish_step_summary(summary_path: str, summary_kwargs: Mapping[str, Any]) 
             raise OSError(
                 f"GITHUB_STEP_SUMMARY already exceeds {MAX_STEP_SUMMARY_BYTES}-byte limit"
             )
-        rendered = _render_step_summary(**summary_kwargs, max_bytes=remaining)
+        try:
+            rendered = _render_step_summary(**summary_kwargs, max_bytes=remaining)
+        except ValueError:
+            if not correction:
+                raise
+            code = summary_kwargs["error_code"]
+            rendered = (
+                "\n**Publication failed. Disregard the preceding verification.**\n\n"
+                f"Verdict: TAMPER_OR_INVALID. Action exit code: 3. Error: {code}.\n"
+            )
+            if len(rendered.encode("utf-8")) > min(remaining, _FAILURE_NOTICE_BYTES):
+                raise
         _append_locked(
             stream,
             rendered.encode("utf-8"),
@@ -705,6 +744,19 @@ def _print_report(text: str) -> None:
             with open(os.devnull, "wb") as sink:
                 os.dup2(sink.fileno(), sys.stdout.fileno())
         raise
+
+
+def _same_destination(summary_path: str | None, output_path: str | None) -> bool:
+    """Detect aliases before a second lock attempt can obscure the conflict."""
+    if not summary_path or not output_path:
+        return False
+    if os.path.normcase(os.path.abspath(summary_path)) == os.path.normcase(os.path.abspath(output_path)):
+        return True
+    try:
+        return os.path.samestat(os.lstat(summary_path), os.lstat(output_path))
+    except (OSError, ValueError):
+        # The destination may not exist yet. Also check both open descriptors.
+        return False
 
 
 def _emit_result(
@@ -825,7 +877,12 @@ def _emit_result(
     code = "STEP_SUMMARY_WRITE_FAILED"
     summary_stream = None
     output_stream = None
+    output_attempt = None
+    destination_conflict = _same_destination(summary_path, output_path)
     try:
+        if destination_conflict:
+            code = "GITHUB_OUTPUT_WRITE_FAILED"
+            raise OSError("GITHUB_OUTPUT and GITHUB_STEP_SUMMARY must not reference the same file")
         summary_data = b""
         summary_st = None
         if summary_path:
@@ -833,6 +890,8 @@ def _emit_result(
             summary_st = os.fstat(summary_stream.fileno())
             needs_nl = _stream_needs_leading_newline(summary_stream, summary_st.st_size)
             remaining = MAX_STEP_SUMMARY_BYTES - summary_st.st_size - (1 if needs_nl else 0)
+            if action_exit_code == 0:
+                remaining -= _FAILURE_NOTICE_BYTES
             if remaining < 0:
                 raise OSError(
                     f"GITHUB_STEP_SUMMARY already exceeds {MAX_STEP_SUMMARY_BYTES}-byte limit"
@@ -848,6 +907,7 @@ def _emit_result(
             if summary_st is not None and os.path.samestat(
                 summary_st, os.fstat(output_stream.fileno())
             ):
+                destination_conflict = True
                 raise OSError(
                     "GITHUB_OUTPUT and GITHUB_STEP_SUMMARY must not reference the same file"
                 )
@@ -875,7 +935,11 @@ def _emit_result(
             stream_to_close = output_stream
             output_stream = None
             try:
-                _append_locked(stream_to_close, _render_outputs(outputs).encode("utf-8"))
+                output_data = _render_outputs(outputs).encode("utf-8")
+                before = os.fstat(stream_to_close.fileno())
+                prefix = b"\n" if _stream_needs_leading_newline(stream_to_close, before.st_size) else b""
+                output_attempt = before, prefix + output_data
+                _append_locked(stream_to_close, output_data)
             except BaseException:
                 try:
                     stream_to_close.close()
@@ -912,14 +976,14 @@ def _emit_result(
             "error_message": message,
             "checks": [],
         }
-        if summary_path:
+        if summary_path and not destination_conflict and not _same_destination(summary_path, output_path):
             try:
-                _publish_step_summary(summary_path, failure_summary_kwargs)
+                _publish_step_summary(summary_path, failure_summary_kwargs, correction=True)
             except (OSError, UnicodeError, ValueError) as retry:
                 report["message"] += f". Could not publish GITHUB_STEP_SUMMARY: {retry}"
         if output_path:
             try:
-                with _publication(output_path, _render_outputs(failed)):
+                with _publication(output_path, _render_outputs(failed), retry_of=output_attempt):
                     pass
             except (OSError, UnicodeError, ValueError) as retry:
                 report["message"] += f". Could not publish GITHUB_OUTPUT: {retry}"

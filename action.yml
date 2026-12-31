@@ -145,7 +145,11 @@ runs:
         done
         PIP_CONFIG_FILE="${NULL_DEVICE}" "${VENV_PYTHON}" -I -m pip install \
           --isolated --disable-pip-version-check --no-input --quiet \
-          "${PKG_SPEC}" "cryptography>=41"
+          --only-binary=:all: --require-hashes -r "${GITHUB_ACTION_PATH}/.github/action/requirements.lock"
+        # Runtime and build dependencies are already installed from the reviewed wheel set.
+        PIP_CONFIG_FILE="${NULL_DEVICE}" "${VENV_PYTHON}" -I -m pip install \
+          --isolated --disable-pip-version-check --no-input --quiet \
+          --no-deps --no-build-isolation "${PKG_SPEC}"
         "${VENV_PYTHON}" -I -c '
         import pathlib, sys
         import cryptography

@@ -158,7 +158,7 @@ def test_multiline_quoted_flow_scalars_are_rejected(yaml_text):
         mod.parse_yaml_safe(yaml_text)
 
 
-def test_multiline_flow_preserves_quoted_hashes_and_scales_linearly():
+def test_multiline_flow_preserves_quoted_hashes():
     doc = mod.parse_yaml_safe(
         'items: [\n'
         '  "first # literal", # trailing comment\n'
@@ -176,10 +176,133 @@ def test_multiline_flow_preserves_quoted_hashes_and_scales_linearly():
         ]
     }
 
-    count = 3000
+
+@pytest.mark.parametrize("count", [30, 300, 3000])
+def test_multiline_flow_scans_each_physical_line_once(monkeypatch, count):
+    scan = mod._scan_flow_line
+    scanned = []
+
+    def observe(line, stack, *, line_no):
+        scanned.append((line_no, len(line)))
+        return scan(line, stack, line_no=line_no)
+
+    monkeypatch.setattr(mod, "_scan_flow_line", observe)
     lines = ["items: ["] + [f'  "entry-{i}", # line {i}' for i in range(count)] + ["]"]
     parsed = mod.parse_yaml_safe("\n".join(lines) + "\n")
     assert parsed == {"items": [f"entry-{i}" for i in range(count)]}
+    assert scanned == [(1, 1)] + [(idx, len(line)) for idx, line in enumerate(lines[1:], 2)]
+
+
+@pytest.mark.parametrize("text", [
+    "{? name: first, name: second}", "{?\tname: first}", "{?: first}",
+    "steps: [{? name: first, name: second}]",
+])
+def test_explicit_flow_keys_are_unsupported(text):
+    with pytest.raises(ERROR, match="explicit.*key"):
+        mod.parse_yaml_safe(text)
+
+
+@pytest.mark.parametrize("text", [
+    "name: Release: weekly", "name: Release:\tweekly", "name: Release:",
+    "desc: {name: Release: weekly}", "- name: Release: weekly",
+    "name: @example", "name: %tag", "name: ,value", "name: >broken",
+    "name: |broken", "name: ? example", "name: - example",
+])
+def test_invalid_plain_scalar_syntax_rejected(text):
+    with pytest.raises(ERROR):
+        mod.parse_yaml_safe(text)
+
+
+def test_safe_plain_and_quoted_scalars_preserve_punctuation():
+    assert mod.parse_yaml_safe(
+        'key: {"? name": "Release: weekly", ?name: https://example.com:8443/weekly}\n'
+        "opts: [-q, :one, ?two, 'a: b', '@example']\n"
+    ) == {
+        "key": {"? name": "Release: weekly", "?name": "https://example.com:8443/weekly"},
+        "opts": ["-q", ":one", "?two", "a: b", "@example"],
+    }
+
+
+def test_first_key_accepts_indentationless_sequences_without_consuming_siblings():
+    text = (
+        "- args:\n"
+        "  # first group\n"
+        "  - value\n"
+        "  - nested:\n"
+        "    - on\n"
+        "    - off\n"
+        "    name: child\n"
+        "  env:\n"
+        "  - another\n"
+        "  name: parent\n"
+        "- args:\n"
+        "  name: empty\n"
+    )
+    assert mod.parse_yaml_safe(text) == [
+        {"args": ["value", {"nested": ["on", "off"], "name": "child"}], "env": ["another"], "name": "parent"},
+        {"args": None, "name": "empty"},
+    ]
+
+
+def test_yaml_core_scalar_spellings():
+    values = mod.parse_yaml_safe("[true, True, TRUE, false, False, FALSE, null, Null, NULL, ~, TrUe, FALse, nUlL]")
+    assert values == [True, True, True, False, False, False, None, None, None, None, "TrUe", "FALse", "nUlL"]
+
+
+@pytest.mark.parametrize("kind", ["streamable-http", "sse"])
+@pytest.mark.parametrize("fields", [{}, {"url": []}, {"url": 5}, {"url": None}, {"url": "https://"}, {"url": "http://host"}])
+def test_package_network_transport_requires_usable_url(tmp_path, kind, fields):
+    doc = _remote_doc()
+    doc["packages"][0]["transport"] = {"type": kind, **fields}
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ERROR, match="package transport url"):
+        mod.validate_official_server_json(path, expect_packages=False)
+
+
+def test_network_transport_urls_and_local_stdio(tmp_path):
+    doc = _remote_doc()
+    for pkg, kind in zip(doc["packages"], ("streamable-http", "sse"), strict=True):
+        pkg["transport"] = {"type": kind, "url": "https://example.com:8443/mcp"}
+    path = tmp_path / "server.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    mod.validate_official_server_json(path)
+    mod.validate_official_server_json(ROOT / "server.json")
+
+
+def test_collect_uses_only_from_jobs_and_steps():
+    steps = [
+        {"uses": "  actions/checkout@main  ", "with": {"uses": ["ordinary", "input"]}},
+        {"run": "echo ok", "env": {"uses": "not-a-reference"}},
+    ]
+    jobs = {
+        "uses": {"uses": "org/repo/.github/workflows/build.yml@main", "with": {"uses": False}},
+        "task": {"env": {"uses": None}, "steps": steps},
+    }
+    assert mod._collect_uses_refs(jobs) == ["org/repo/.github/workflows/build.yml@main", "actions/checkout@main"]
+    assert mod._collect_uses_refs(steps) == ["actions/checkout@main"]
+
+
+@pytest.mark.parametrize("node", [{"job": {"uses": None}}, [{"uses": []}], {"job": {"steps": [{"uses": " "}]}}])
+def test_reject_malformed_direct_action_references(node):
+    with pytest.raises(ERROR, match="uses value"):
+        mod._collect_uses_refs(node)
+
+
+def test_deep_json_reports_path_in_validation_error(tmp_path, monkeypatch):
+    path = tmp_path / "deep.json"
+    path.write_text("[[0]]", encoding="utf-8")
+
+    # The C decoder's nesting threshold varies by Python version and platform.
+    def depth_exceeded(text, **kwargs):
+        assert text == "[[0]]"
+        raise RecursionError("decoder nesting limit")
+
+    monkeypatch.setattr(mod.json, "loads", depth_exceeded)
+    with pytest.raises(ERROR, match="invalid JSON") as exc:
+        mod._load_json(path)
+    assert str(path) in str(exc.value)
+    assert isinstance(exc.value.__cause__, RecursionError)
 
 
 @pytest.mark.parametrize("bad_flow", [

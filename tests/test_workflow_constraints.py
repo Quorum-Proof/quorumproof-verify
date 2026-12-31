@@ -35,11 +35,29 @@ def test_reviewed_release_has_both_digest_checks_and_no_overrides(validator):
     validator.validate_oidc_workflow(WORKFLOW)
     doc = validator.parse_yaml_safe(WORKFLOW.read_text(encoding="utf-8"))
     publish = doc["jobs"]["publish"]["steps"]
-    for step in (publish[-3], publish[-1]):
+    for step, operation in ((publish[-3], "validate"), (publish[-1], "publish")):
         assert step["env"]["VALIDATED_DIGEST"] == "${{ needs.validate.outputs.manifest_digest }}"
         script = step["run"].strip().splitlines()
-        assert script[-2].endswith("validated-manifest/server.json | sha256sum -c -")
-        assert script[-1].startswith("./mcp-publisher ")
+        command = f"./mcp-publisher {operation} validated-manifest/server.json"
+        assert script.count(command) == 1
+        index = script.index(command)
+        assert index > 0 and script[index - 1].endswith("validated-manifest/server.json | sha256sum -c -")
+        if operation == "validate":
+            assert index == len(script) - 1
+        else:
+            assert 'before="$(read_version)"' in script[:index]
+            assert 'after="$(read_version)"' in [line.strip() for line in script[index + 1:]]
+
+
+@pytest.mark.parametrize("replacement", [
+    "cancel-in-progress: true", "cancel-in-progress: 0",
+    "cancel-in-progress: false\n      additional: value",
+])
+def test_publish_serializes_workflow_runs_for_same_ref(validator, tmp_path, replacement):
+    text = WORKFLOW.read_text(encoding="utf-8")
+    reject(validator, tmp_path, text.replace("cancel-in-progress: false", replacement, 1), "publish concurrency")
+    reject(validator, tmp_path, text.replace("qp-mcp-publish-${{ github.ref }}", "all-releases", 1),
+           "publish concurrency")
 
 
 @pytest.mark.parametrize("prefix, indent", [
@@ -206,3 +224,49 @@ def test_digest_survives_both_validators(validator, tmp_path):
                      ("sha256sum -c -", "true"), ("./mcp-publisher validate server.json",
                       "./mcp-publisher validate server.json\n          echo other > server.json")):
         reject(validator, tmp_path, text.replace(old, new, 1))
+
+
+def test_release_gate_models_actions_case_insensitive_tag_prefix(validator, monkeypatch):
+    gate = "startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' || " \
+           "startsWith(github.ref, 'refs/tags/v') && github.event_name == 'workflow_dispatch' && inputs.dry_run == 'false'"
+    evaluate = validator._eval_gha_publish_ast
+    observed = {}
+
+    def observe(node, env):
+        result = evaluate(node, env)
+        if node[0] == "OR":
+            observed[env["github.ref"], env["github.event_name"], env["inputs.dry_run"]] = result
+        return result
+
+    monkeypatch.setattr(validator, "_eval_gha_publish_ast", observe)
+    validator._validate_publish_if_expression(gate, WORKFLOW)
+    for ref in ("refs/tags/v1", "refs/tags/V1", "refs/TaGs/V1"):
+        assert observed[ref, "push", ""]
+        assert observed[ref, "workflow_dispatch", "false"]
+        assert not observed[ref, "workflow_dispatch", "true"]
+    assert not observed["refs/heads/V1", "push", ""]
+
+
+@pytest.mark.parametrize("bad", ["[not, text]", "{label: text}", "null", "false"])
+@pytest.mark.parametrize("marker, reason", [
+    ("name: Publish to Official MCP Registry", "workflow name"),
+    ("        description: ", "dry_run description"),
+    ("      - name: Checkout repository", "validate step"),
+    ("      - name: Run local manifest validation", "validate step"),
+    ("      - name: Require a protected release tag", "release-check step"),
+    ("      - name: Download validated server.json", "publish step"),
+    ("      - name: Authenticate via GitHub", "publish step"),
+])
+def test_release_metadata_requires_strings(validator, tmp_path, bad, marker, reason):
+    text = WORKFLOW.read_text(encoding="utf-8")
+    start = text.index(": ", text.index(marker)) + 2
+    end = text.index("\n", start)
+    reject(validator, tmp_path, text[:start] + bad + text[end:], reason)
+
+
+def test_dispatch_description_can_be_omitted(validator, tmp_path):
+    text = WORKFLOW.read_text(encoding="utf-8")
+    description = next(line for line in text.splitlines(keepends=True) if line.startswith("        description:"))
+    target = tmp_path / "workflow.yml"
+    target.write_text(text.replace(description, "", 1), encoding="utf-8")
+    validator.validate_oidc_workflow(target)

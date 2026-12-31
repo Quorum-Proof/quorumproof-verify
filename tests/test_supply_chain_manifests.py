@@ -573,6 +573,8 @@ def test_docker_catalog_validator_uses_static_ast_without_executing_or_caching_c
     good_yaml = (DOCKER_DIR / "server.yaml").read_text(encoding="utf-8")
     good_df = (DOCKER_DIR / "Dockerfile").read_text(encoding="utf-8")
 
+    handler = '\ndef handle_message(msg):\n    method = msg.get("method")\n    req_id = msg.get("id")\n    if method == "tools/list":\n        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}\n'
+
     def _make_synthetic_repo(name: str, tool_names: list[str]) -> Path:
         repo = tmp_path / name
         (repo / "deploy" / "docker-mcp").mkdir(parents=True)
@@ -609,15 +611,20 @@ def test_docker_catalog_validator_uses_static_ast_without_executing_or_caching_c
             + repr(mcp_tools).replace("'ANNOT_PLACEHOLDER'", "READ_ONLY_ANNOTATIONS")
             + "\n"
         )
-        (repo / "src" / "quorumproof_verify" / "mcp_server.py").write_text(mcp_source, encoding="utf-8")
+        (repo / "src" / "quorumproof_verify" / "mcp_server.py").write_text(mcp_source + handler, encoding="utf-8")
         return repo
 
     repo_a = _make_synthetic_repo("repo_a", ["tool_a1", "tool_a2", "tool_a3"])
     repo_b = _make_synthetic_repo("repo_b", ["tool_b1", "tool_b2", "tool_b3"])
 
     orig_sys_path = list(sys.path)
-    mod.validate_docker_mcp_catalog(repo_a)
-    mod.validate_docker_mcp_catalog(repo_b)
+    for fixture in (repo_a, repo_b):
+        # These two intentionally different catalogs have independent synthetic
+        # approvals. Keep the real, pinned-revision check in the validator.
+        source = fixture / "src/quorumproof_verify/mcp_server.py"
+        commit = mod.validate_docker_server_yaml(fixture / "deploy/docker-mcp/server.yaml")
+        mod._REVIEWED_TOOL_SCHEMAS[commit] = mod._schema_digest(mod._extract_mcp_server_tools_static(source))
+        mod.validate_docker_mcp_catalog(fixture)
     assert not (repo_a / "execution-marker").exists()
     assert not (repo_b / "execution-marker").exists()
     assert sys.path == orig_sys_path

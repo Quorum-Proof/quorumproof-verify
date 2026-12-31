@@ -36,6 +36,12 @@ def test_continuations_preserve_only_explicit_whitespace():
     assert instructions == [("USER", "65532:65532"), ("RUN", "one   two"), ("RUN", r"literal\\"), ("USER", "42")]
 
 
+@pytest.mark.parametrize("tail", ["\\", "\\\n", "\\\r\n# comment\r\n", "RUN one \\\n# comment\n"])
+def test_dangling_continuation_rejected_even_when_buffer_is_empty(tail):
+    with pytest.raises(validator.ManifestValidationError, match="Unterminated Dockerfile continuation"):
+        validator.parse_dockerfile_instructions("RUN ok\n" + tail)
+
+
 @pytest.mark.parametrize("header", ["ENV MESSAGE=<<END", "LABEL note=<<END", 'RUN echo "<<END"'])
 def test_literal_marker_preserves_next_instruction(header):
     parsed = validator.parse_dockerfile_instructions(header + "\nUSER 42\n")
@@ -121,6 +127,54 @@ def test_reviewed_dockerfile_works_on_crlf_checkout(tmp_path):
     validator.validate_dockerfile_hardening(dockerfile)
 
 
+def _catalog_with_volume(tmp_path, mount, *, default=False):
+    server = (DOCKER / "server.yaml").read_text(encoding="utf-8")
+    before = "  disableNetwork: true"
+    assert server.count(before) == 1
+    server = server.replace(before, before + '\n  volumes:\n    - "' + mount + '"')
+    server += (
+        "\n  parameters:\n    type: object\n    required: [evidence_dir]\n"
+        "    properties:\n      evidence_dir:\n        type: string\n"
+    )
+    if default:
+        server += '        default: "/sample"\n'
+    path = tmp_path / "server.yaml"
+    path.write_text(server, encoding="utf-8")
+    (tmp_path / "Dockerfile").write_bytes((DOCKER / "Dockerfile").read_bytes())
+    return path
+
+
+def test_catalog_accepts_only_explicit_read_only_evidence_mount(tmp_path):
+    mount = "{{quorumproof-verify.evidence_dir}}:/workspace/evidence:ro"
+    validator.validate_docker_server_yaml(_catalog_with_volume(tmp_path, mount))
+    with pytest.raises(validator.ManifestValidationError, match="default"):
+        validator.validate_docker_server_yaml(_catalog_with_volume(tmp_path, mount, default=True))
+
+
+def test_catalog_rejects_duplicate_mounts(tmp_path):
+    mount = "{{quorumproof-verify.evidence_dir}}:/workspace/evidence:ro"
+    path = _catalog_with_volume(tmp_path, mount)
+    text = path.read_text(encoding="utf-8")
+    entry = f'    - "{mount}"\n'
+    assert text.count(entry) == 1
+    path.write_text(text.replace(entry, entry * 2), encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="volume"):
+        validator.validate_docker_server_yaml(path)
+
+
+@pytest.mark.parametrize("mount", [
+    "/sample:/workspace/evidence:ro",
+    "{{quorumproof-verify.evidence_dir}}:/workspace/evidence:rw",
+    "{{quorumproof-verify.evidence_dir}}:/workspace/evidence",
+    "{{quorumproof-verify.evidence_dir}}:/workspace/other:ro",
+    "{{other.evidence_dir}}:/workspace/evidence:ro",
+    "{{quorumproof-verify.evidence_dir}}:/workspace/evidence:ro,other",
+])
+def test_catalog_rejects_unapproved_volume_specs(tmp_path, mount):
+    with pytest.raises(validator.ManifestValidationError, match="volume"):
+        validator.validate_docker_server_yaml(_catalog_with_volume(tmp_path, mount))
+
+
 def _runtime_without_bytecode():
     head, tail = sample().split("AS runtime", 1)
     updated, count = re.subn(r"[ \t]+PYTHONDONTWRITEBYTECODE=1[ \t]*\\\n", "", tail, count=1)
@@ -157,13 +211,24 @@ def test_quote_boundaries_reject_misbound_or_escaped_values(tmp_path, snippet):
 
 
 def test_from_preserves_quote_boundaries_during_expansion(tmp_path):
-    base = "ARG P=\"\"\nARG Ppython=unpinned\n" + sample().replace(
-        "FROM ${PYTHON_BASE} AS runtime",
-        'FROM "$P""$PYTHON_BASE" AS runtime',
+    # The literal suffix completes the digest. Removing quotes first would
+    # reference a different, explicitly defined variable with no digest.
+    source = sample()
+    images = re.findall(r"(?m)^ARG PYTHON_BASE=(\S+)$", source)
+    assert len(images) == 1
+    prefix, suffix = images[0][:-8], images[0][-8:]
+    assert re.fullmatch(r"[a-f0-9]{8}", suffix)
+    updated, count = re.subn(
+        r"(?m)^FROM \$\{PYTHON_BASE\} AS runtime$", f'FROM "$P"{suffix} AS runtime', source,
     )
+    assert count == 1
+    base = f"ARG P={prefix}\nARG P{suffix}=unpinned\n" + updated
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text(base, encoding="utf-8")
     validator.validate_dockerfile_hardening(dockerfile)
+    dockerfile.write_text(base.replace('FROM "$P"', "FROM $P"), encoding="utf-8")
+    with pytest.raises(validator.ManifestValidationError, match="@sha256"):
+        validator.validate_dockerfile_hardening(dockerfile)
 
 
 @pytest.mark.parametrize("snippet", [
@@ -222,6 +287,11 @@ def test_env_rejects_unresolved_or_unsupported_keys(tmp_path, snippet):
 
 
 @pytest.mark.parametrize("entrypoint", [
+    "ENTRYPOINT MODE=check",
+    "ENTRYPOINT A=1 B='two words' # assignments only",
+    "ENTRYPOINT >out",
+    "ENTRYPOINT MODE=check 2>errors",
+    "ENTRYPOINT < input MODE=check >output",
     "ENTRYPOINT # comment only",
     "ENTRYPOINT #comment",
     "ENTRYPOINT # /opt/venv/bin/python -m quorumproof_verify.cli mcp",
@@ -230,7 +300,7 @@ def test_env_rejects_unresolved_or_unsupported_keys(tmp_path, snippet):
     'ENTRYPOINT "" # comment',
     "ENTRYPOINT ; # comment",
 ])
-def test_comment_only_shell_entrypoints_are_rejected(tmp_path, entrypoint):
+def test_shell_entrypoints_without_a_command_are_rejected(tmp_path, entrypoint):
     dockerfile = tmp_path / "Dockerfile"
     replaced = sample().replace(
         'ENTRYPOINT ["/opt/venv/bin/python", "-m", "quorumproof_verify.cli", "mcp"]',
@@ -247,6 +317,7 @@ def test_comment_only_shell_entrypoints_are_rejected(tmp_path, entrypoint):
 
 
 @pytest.mark.parametrize("entrypoint", [
+    "ENTRYPOINT MODE=check 2>errors /opt/venv/bin/python -m quorumproof_verify.cli mcp",
     "ENTRYPOINT /opt/venv/bin/python -m quorumproof_verify.cli mcp # trailing comment",
     "ENTRYPOINT /opt/venv/bin/python -m quorumproof_verify.cli mcp # comment with 'unclosed",
     'ENTRYPOINT /opt/venv/bin/python -c "print(\'#ok\')"',

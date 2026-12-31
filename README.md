@@ -143,7 +143,9 @@ Release checks compare each complete workflow script against its reviewed SHA-25
 
 Run offline SHA-256 and Ed25519 evidence bundle verification in CI (Linux, macOS, and Windows runners) and attach a Markdown verification ledger to `$GITHUB_STEP_SUMMARY`.
 
-**Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which may require network access. A trusted local `package-source` changes the verifier package only. The installer still requests `cryptography` separately and ignores inherited pip settings. For disconnected use, preinstall both packages and set `skip-install` as shown below.
+**Network note:** Verification itself (`scripts/run_verify.py`) makes zero network calls. By default (`skip-install: 'false'`), the action runs `actions/setup-python` and `pip install` inside a fresh isolated virtual environment, which may require network access. A trusted local `package-source` changes the verifier package only. The installer first checks the hashes of the pinned build and signature dependencies, then installs the verifier with dependency resolution and build isolation disabled. A custom package source must be trusted. The installer ignores inherited pip settings. For disconnected use, preinstall both packages and set `skip-install` as shown below.
+
+To update the Action’s wheel set, review the exact versions in [requirements.in](.github/action/requirements.in), then run [the lock generator](scripts/lock_action_dependencies.py) with Python and uv. It excludes uploads from the last seven days. Review and commit the generated [requirements.lock](.github/action/requirements.lock) alongside the inputs.
 
 Provision the trusted signer public key independently in a read-only runner location. Keep it outside the pull request checkout and the evidence bundle.
 

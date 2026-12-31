@@ -29,10 +29,12 @@ import argparse
 import errno
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
 import stat
+import struct
 import tempfile
 import urllib.error
 import urllib.parse
@@ -117,10 +119,10 @@ def _parse_single_verifier_json(raw_out: str) -> dict[str, Any]:
         )
     try:
         parsed = json.loads(raw_out)
-    except ValueError as exc:
+    except (ValueError, RecursionError):
         raise BundleVerificationError(
             "VERIFIER_OUTPUT_INVALID", "Verifier output is not a single valid JSON document"
-        ) from exc
+        ) from None
     if not isinstance(parsed, dict):
         raise BundleVerificationError(
             "VERIFIER_OUTPUT_INVALID", "Verifier output must be a JSON object"
@@ -210,53 +212,71 @@ def _validate_verifier_payload(parsed: Mapping[str, Any]) -> dict[str, Any]:
         raise BundleVerificationError(
             "VERIFIER_OUTPUT_INVALID", "files_verified must be a positive integer"
         )
-    if "total_checks" in parsed:
-        total_checks = parsed["total_checks"]
-        if type(total_checks) is not int or total_checks <= 0:
+    counters = ("total_checks", "matched_count", "drift_count")
+    if any(key in parsed for key in counters):
+        if not all(key in parsed for key in counters):
             raise BundleVerificationError(
-                "EMPTY_OR_INVALID_CHECKS",
-                "total_checks must be a positive integer",
+                "EVIDENCE_COUNT_MISMATCH", "Verifier check counts must be supplied together"
             )
-    if "matched_count" in parsed:
-        matched_count = parsed["matched_count"]
-        if type(matched_count) is not int or matched_count < 0:
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "matched_count must be a nonnegative integer",
-            )
-    if "drift_count" in parsed:
-        drift_count = parsed["drift_count"]
-        if type(drift_count) is not int or drift_count < 0:
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "drift_count must be a nonnegative integer",
-            )
-    if (
-        "total_checks" in parsed
-        and "matched_count" in parsed
-        and "drift_count" in parsed
-    ):
-        total_checks = parsed["total_checks"]
-        matched_count = parsed["matched_count"]
-        drift_count = parsed["drift_count"]
-        if matched_count + drift_count != total_checks:
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "matched_count + drift_count must equal total_checks",
-            )
-        if bundle_verdict == "PASS_READY_FOR_RELEASE" and (
-            matched_count != total_checks or drift_count != 0
-        ):
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "PASS_READY_FOR_RELEASE requires matched_count == total_checks and drift_count == 0",
-            )
-        if bundle_verdict == "HOLD_REGRESSION_DETECTED" and drift_count == 0:
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "HOLD_REGRESSION_DETECTED requires drift_count > 0",
-            )
+        _validate_counts(bundle_verdict, *(parsed[key] for key in counters))
     return dict(parsed)
+
+
+def _validate_counts(bundle_verdict: str, total: int, matched: int, drift: int) -> None:
+    if type(total) is not int or total <= 0:
+        raise BundleVerificationError(
+            "EMPTY_OR_INVALID_CHECKS", "total_checks must be a positive integer"
+        )
+    if (
+        type(matched) is not int or matched < 0
+        or type(drift) is not int or drift < 0
+        or matched + drift != total
+    ):
+        raise BundleVerificationError(
+            "EVIDENCE_COUNT_MISMATCH", "Check counts must be nonnegative integers summing to total_checks"
+        )
+    if bundle_verdict == "PASS_READY_FOR_RELEASE" and drift:
+        raise BundleVerificationError(
+            "EVIDENCE_COUNT_MISMATCH", "PASS_READY_FOR_RELEASE requires zero drift"
+        )
+    if bundle_verdict == "HOLD_REGRESSION_DETECTED" and not drift:
+        raise BundleVerificationError(
+            "EVIDENCE_COUNT_MISMATCH", "HOLD_REGRESSION_DETECTED requires at least one drift check"
+        )
+
+
+def _preflight_member_count(stream: io.BytesIO) -> None:
+    """Count central headers before ZipFile allocates one ZipInfo for every entry."""
+    # Use the same bounded trailer reader as ZipFile, including ZIP64 and comments.
+    end_record = zipfile._EndRecData(stream)
+    if not end_record:
+        raise zipfile.BadZipFile("Missing end of central directory")
+    declared = end_record[zipfile._ECD_ENTRIES_TOTAL]
+    directory_size = end_record[zipfile._ECD_SIZE]
+    end = end_record[zipfile._ECD_LOCATION]
+    if end_record[zipfile._ECD_SIGNATURE] == zipfile.stringEndArchive64:
+        # Older Python versions keep the classic trailer position for ZIP64.
+        stream.seek(end)
+        if stream.read(4) == zipfile.stringEndArchive:
+            end -= zipfile.sizeEndCentDir64 + zipfile.sizeEndCentDir64Locator
+    if directory_size > end:
+        raise zipfile.BadZipFile("Invalid central directory bounds")
+    stream.seek(end - directory_size)
+    count = 0
+    while stream.tell() < end:
+        count += 1
+        if max(count, declared) > MAX_QPB_ARCHIVE_MEMBERS:
+            raise BundleVerificationError(
+                "ARCHIVE_TOO_MANY_MEMBERS", f"Archive exceeds {MAX_QPB_ARCHIVE_MEMBERS} member limit"
+            )
+        # ZIP central file header, followed by name, extra and comment fields.
+        header = stream.read(46)
+        if len(header) != 46 or not header.startswith(b"PK\x01\x02"):
+            raise zipfile.BadZipFile("Invalid central file header")
+        stream.seek(sum(struct.unpack_from("<HHH", header, 28)), os.SEEK_CUR)
+    if stream.tell() != end or count != declared:
+        raise zipfile.BadZipFile("Inconsistent central directory")
+    stream.seek(0)
 
 
 def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
@@ -315,9 +335,20 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
         | getattr(os, "O_BINARY", 0)
     )
 
+    # Both the preflight and ZipFile must see the same bytes even if the
+    # descriptor's contents change between reads. Keep the snapshot bounded.
     with archive_stream:
         try:
-            zf = zipfile.ZipFile(archive_stream, "r")
+            raw_archive = archive_stream.read(MAX_QPB_ARCHIVE_BYTES + 1)
+        except OSError as exc:
+            raise BundleVerificationError("ARCHIVE_UNREADABLE", "Cannot read archive") from exc
+    if len(raw_archive) > MAX_QPB_ARCHIVE_BYTES:
+        raise BundleVerificationError("ARCHIVE_TOO_LARGE", "Archive exceeds 32 MiB safety limit")
+
+    with io.BytesIO(raw_archive) as snapshot:
+        try:
+            _preflight_member_count(snapshot)
+            zf = zipfile.ZipFile(snapshot, "r")
         except (
             zipfile.BadZipFile,
             zipfile.LargeZipFile,
@@ -342,6 +373,7 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
                 seen_targets: set[str] = set()
                 seen_folded: set[str] = set()
                 seen_dir_folded: set[str] = set()
+                top_level: set[str] = set()
                 declared_uncompressed = 0
 
                 for info in infos:
@@ -364,6 +396,7 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
                         raise BundleVerificationError(
                             "ARCHIVE_PATH_UNSAFE", f"Unsafe member path {orig_name!r}"
                         )
+                    top_level.add(parts[0])
                     if len(parts) > MAX_QPB_ARCHIVE_PATH_DEPTH:
                         raise BundleVerificationError(
                             "ARCHIVE_PATH_TOO_DEEP",
@@ -440,6 +473,15 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
                         "Archive member collides with directory path",
                     )
 
+                if "MANIFEST.sha256" in seen_targets:
+                    root = dest_resolved
+                elif len(top_level) == 1 and f"{next(iter(top_level))}/MANIFEST.sha256" in seen_targets:
+                    root = dest_resolved / next(iter(top_level))
+                else:
+                    raise BundleVerificationError(
+                        "MANIFEST_NOT_FOUND", "Archive requires one bundle root with no siblings"
+                    )
+
                 total_uncompressed = 0
                 for info, target in planned_files:
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -475,19 +517,7 @@ def _safe_extract_qpb_archive(archive_path: Path, dest_dir: Path) -> Path:
                 "ARCHIVE_CORRUPTED", f"Corrupted or unreadable .qpb archive member: {exc}"
             ) from exc
 
-    if (dest_resolved / "MANIFEST.sha256").is_file():
-        return dest_resolved
-    subdirs = [
-        p
-        for p in dest_resolved.iterdir()
-        if p.is_dir() and (p / "MANIFEST.sha256").is_file()
-    ]
-    if len(subdirs) == 1:
-        return subdirs[0]
-    raise BundleVerificationError(
-        "MANIFEST_NOT_FOUND",
-        "Archive does not contain a root MANIFEST.sha256 bundle",
-    )
+    return root
 
 
 def _collect_distinct_context_strings(
@@ -690,18 +720,7 @@ def verify_bundle_offline(
             )
 
         bundle_verdict = str(verified_payload["bundle_verdict"])
-        if bundle_verdict == "PASS_READY_FOR_RELEASE" and (
-            matched_checks != total_checks or drift_checks != 0
-        ):
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "PASS_READY_FOR_RELEASE requires matched_checks == total_checks and drift_checks == 0",
-            )
-        if bundle_verdict == "HOLD_REGRESSION_DETECTED" and drift_checks == 0:
-            raise BundleVerificationError(
-                "EVIDENCE_COUNT_MISMATCH",
-                "HOLD_REGRESSION_DETECTED requires at least one drift check",
-            )
+        _validate_counts(bundle_verdict, total_checks, matched_checks, drift_checks)
 
         failed_ids = tuple(failed_ids_list)
         source_snapshot_sha256 = _validate_optional_evidence_sha256(
@@ -946,19 +965,9 @@ def build_vanta_custom_resource_payload(
             "LLM_CALL_COUNT_INVALID",
             "llm_calls_in_verdict_path must be a nonnegative integer",
         )
-    if (
-        type(verified.total_checks) is not int
-        or type(verified.matched_checks) is not int
-        or type(verified.drift_checks) is not int
-        or verified.total_checks < 0
-        or verified.matched_checks < 0
-        or verified.drift_checks < 0
-        or verified.matched_checks + verified.drift_checks != verified.total_checks
-    ):
-        raise BundleVerificationError(
-            "EVIDENCE_COUNT_MISMATCH",
-            "Verified summary check counts are invalid or inconsistent",
-        )
+    _validate_counts(
+        verified.bundle_verdict, verified.total_checks, verified.matched_checks, verified.drift_checks
+    )
 
     resolved_release_ref, resolved_environment = _resolve_bound_release_and_environment(
         verified,
@@ -1149,14 +1158,18 @@ def _read_bounded_response(resp: Any, limit: int, endpoint_label: str) -> bytes:
     headers = getattr(resp, "headers", None)
     if headers is None and hasattr(resp, "info"):
         headers = resp.info()
+    declared = None
     if headers is not None and hasattr(headers, "get"):
         raw_len = headers.get("Content-Length")
-        if isinstance(raw_len, str):
-            stripped_len = raw_len.strip()
-            if stripped_len.isascii() and stripped_len.isdigit() and int(stripped_len) > limit:
+        if raw_len is not None:
+            if not isinstance(raw_len, str) or not re.fullmatch(r"[0-9]+", raw_len.strip()):
+                raise VantaTransportError(f"Invalid Content-Length from {endpoint_label}")
+            digits = raw_len.strip().lstrip("0") or "0"
+            if len(digits) > len(str(limit)) or int(digits) > limit:
                 raise VantaTransportError(
                     f"Response from {endpoint_label} exceeded {limit} byte limit"
                 )
+            declared = int(digits)
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -1171,6 +1184,8 @@ def _read_bounded_response(resp: Any, limit: int, endpoint_label: str) -> bytes:
                 f"Response from {endpoint_label} exceeded {limit} byte limit"
             )
         chunks.append(bytes(chunk))
+    if declared is not None and total != declared:
+        raise VantaTransportError(f"Content-Length mismatch from {endpoint_label}")
     return b"".join(chunks)
 
 
@@ -1270,8 +1285,8 @@ def fetch_vanta_access_token(
         )
     try:
         token_obj = json.loads(raw.decode("utf-8"))
-    except ValueError as exc:
-        raise VantaTransportError("Token endpoint returned non-JSON response") from exc
+    except (ValueError, RecursionError):
+        raise VantaTransportError("Token endpoint returned invalid JSON") from None
     if not isinstance(token_obj, dict) or not isinstance(token_obj.get("access_token"), str) or not token_obj["access_token"]:
         raise VantaTransportError("Token response missing access_token")
     _validate_bearer_token(token_obj["access_token"])
@@ -1317,9 +1332,10 @@ def push_vanta_custom_resources(
         )
     try:
         parsed_resp = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-    except ValueError as exc:
-        raise VantaTransportError("Custom resource endpoint returned non-JSON response") from exc
+    except (ValueError, RecursionError):
+        raise VantaTransportError("Custom resource endpoint returned invalid JSON") from None
     return {
+        "status": "pending" if status == 202 else "synced",
         "http_status": status,
         "endpoint": _sanitize_endpoint_for_log(url),
         "response": parsed_resp,
@@ -1339,10 +1355,10 @@ def _load_trusted_release_map(path: Path | None) -> Mapping[str, Mapping[str, An
     try:
         raw = path.read_text(encoding="utf-8")
         doc = json.loads(raw, object_pairs_hook=_unique_release_object)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError):
         raise BundleVerificationError(
-            "RELEASE_MAP_INVALID", f"Unable to load trusted release map: {exc}"
-        ) from exc
+            "RELEASE_MAP_INVALID", "Unable to load trusted release map"
+        ) from None
     if not isinstance(doc, dict):
         raise BundleVerificationError(
             "RELEASE_MAP_INVALID", "Trusted release map JSON root must be an object"
@@ -1515,7 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "mode": "live",
-                "status": "synced",
+                "status": sync_result["status"],
                 "http_status": sync_result["http_status"],
                 "endpoint": sync_result["endpoint"],
                 "uniqueId": payload["resources"][0]["uniqueId"],
@@ -1525,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
             indent=2,
         )
     )
-    return 0
+    return 5 if sync_result["status"] == "pending" else 0
 
 
 if __name__ == "__main__":

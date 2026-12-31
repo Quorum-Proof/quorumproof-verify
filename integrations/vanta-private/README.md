@@ -28,13 +28,16 @@ By default, `releaseRef` and `environment` are derived directly from the verifie
 
 ### 2. Live Sync via Vanta Private Integration
 
-Create a Private Integration in Vanta Developer Console, register the schema in `custom_resource_schema.json`, create Custom Tests mapped to `PCAOB AS 2201 / SOX 404 ITGC` and `SOC 2 CC8.1` (scoped to expected production `environment` and `releaseRef` from trusted deployment metadata with `releaseApproved == true`, `signatureVerified == true`, `totalChecks > 0`, `matchedChecks == totalChecks`, and `driftChecks == 0`), and export your credentials as environment variables:
+Create a private integration in the Vanta Developer Console and register the [custom resource schema](custom_resource_schema.json). Configure both recommended tests using **every clause** of each `recommendedVantaCustomTests` entry’s `passCondition` and its complete `scope`. The tests check signed release evidence for PCAOB AS 2201, SOX 404 ITGC and SOC 2 CC8.1. The bundle does not certify framework compliance.
+
+- Require `verdict == 'PASS_READY_FOR_RELEASE'`, `releaseApproved == true` and `signatureVerified == true`.
+- Require `totalChecks > 0`, `matchedChecks == totalChecks`, `driftChecks == 0` and `failedRecordIds == []`.
+- Require `netDeltaCents == 0`, `absDeltaCents == 0` and `llmCallsInVerdictPath == 0`.
+- Bind the nonempty `environment` and `releaseRef` to `expectedProductionEnvironment` and `expectedReleaseRef` from independently trusted deployment metadata. Fail the test whenever either binding is missing, empty or mismatched, including when both sides are empty.
+
+Configure `VANTA_CLIENT_ID`, `VANTA_CLIENT_SECRET` and `VANTA_CUSTOM_RESOURCE_ID` through the deployment’s protected environment. A live submission requires a verified signature. HTTP 202 returns `pending` and exit code 5. Confirm completion in Vanta before recording a sync or retrying the submission.
 
 ```bash
-export VANTA_CLIENT_ID="..."
-export VANTA_CLIENT_SECRET="..."
-export VANTA_CUSTOM_RESOURCE_ID="..."
-
 python3 integrations/vanta-private/vanta_qpb_adapter.py \
   --bundle ./release-evidence \
   --pubkey ./trusted-ed25519.pem \

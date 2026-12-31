@@ -13,6 +13,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import traceback
 import unittest
 import urllib.error
 import urllib.parse
@@ -661,6 +662,46 @@ class TestVantaQpbAdapter(unittest.TestCase):
             adapter.build_vanta_custom_resource_payload(contradictory_summary)
         self.assertEqual(ctx_build.exception.code, "VERIFIER_OUTPUT_INVALID")
 
+    def test_checks_are_complete_and_consistent_at_both_boundaries(self) -> None:
+        passing = {
+            "verdict": "PASS_READY_FOR_RELEASE",
+            "bundle_verdict": "PASS_READY_FOR_RELEASE",
+            "signature_verified": True,
+            "manifest_sha256": "a" * 64,
+            "chain_head_sha256": "b" * 64,
+            "files_verified": 2,
+        }
+        hold = dict(passing, verdict="HOLD_REGRESSION_DETECTED", bundle_verdict="HOLD_REGRESSION_DETECTED")
+        unsigned = dict(passing, verdict="INTEGRITY_OK_UNSIGNED", signature_verified=False)
+        for doc in (passing, hold, unsigned):
+            for counts in (
+                {"total_checks": 2},
+                {"matched_count": 1},
+                {"drift_count": 1},
+                {"total_checks": 2, "drift_count": 1},
+                {"total_checks": 2, "matched_count": 1},
+                {"matched_count": 1, "drift_count": 1},
+            ):
+                with self.subTest(verdict=doc["verdict"], incomplete=counts):
+                    with self.assertRaises(adapter.BundleVerificationError) as invalid:
+                        adapter._validate_verifier_payload({**doc, **counts})
+                    self.assertEqual(invalid.exception.code, "EVIDENCE_COUNT_MISMATCH")
+            drift = int(doc is not hold)
+            with self.subTest(verdict=doc["verdict"], drift=drift):
+                with self.assertRaises(adapter.BundleVerificationError) as invalid:
+                    adapter._validate_verifier_payload(
+                        dict(doc, total_checks=2, matched_count=2 - drift, drift_count=drift)
+                    )
+                self.assertEqual(invalid.exception.code, "EVIDENCE_COUNT_MISMATCH")
+                summary = _make_signed_summary(
+                    verdict=doc["verdict"], bundle_verdict=doc["bundle_verdict"],
+                    signature_verified=doc["signature_verified"],
+                    matched_checks=2 - drift, drift_checks=drift,
+                )
+                with self.assertRaises(adapter.BundleVerificationError) as contradictory:
+                    adapter.build_vanta_custom_resource_payload(summary)
+                self.assertEqual(contradictory.exception.code, "EVIDENCE_COUNT_MISMATCH")
+
     def test_nonzero_net_or_absolute_delta_blocks_compliance(self) -> None:
         for net, absolute in ((1, 0), (-1, 1), (0, 2), (True, 0), (False, 0), (0, True), (0, False)):
             with self.subTest(net=net, absolute=absolute):
@@ -698,6 +739,9 @@ class TestVantaQpbAdapter(unittest.TestCase):
                         verdict=verdict,
                         bundle_verdict=bundle_verdict,
                         signature_verified=sig_ok,
+                        matched_checks=1 if verdict == "HOLD_REGRESSION_DETECTED" else 2,
+                        drift_checks=1 if verdict == "HOLD_REGRESSION_DETECTED" else 0,
+                        failed_record_ids=("row-1",) if verdict == "HOLD_REGRESSION_DETECTED" else (),
                     )
                 )["resources"][0]
                 self.assertIs(res["customProperties"]["releaseApproved"], False)
@@ -796,10 +840,9 @@ class TestVantaQpbAdapter(unittest.TestCase):
             drift_checks=0,
             llm_calls_in_verdict_path=0,
         )
-        payload = adapter.build_vanta_custom_resource_payload(zero_summary)
-        props = payload["resources"][0]["customProperties"]
-        self.assertIs(props["releaseApproved"], False)
-        self.assert_unassessed(props)
+        with self.assertRaises(adapter.BundleVerificationError) as ctx_zero:
+            adapter.build_vanta_custom_resource_payload(zero_summary)
+        self.assertEqual(ctx_zero.exception.code, "EMPTY_OR_INVALID_CHECKS")
 
         # Inconsistent counts (matched_checks + drift_checks != total_checks) fail closed
         inconsistent_summary = _make_signed_summary(
@@ -1339,6 +1382,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
             self.assertTrue(zip_targets[0].closed)
             self.assertTrue((extracted / "MANIFEST.sha256").is_file())
             self.assertFalse((dest_race / "escape.txt").exists())
+            self.assertFalse((tmp_path / "escape.txt").exists())
 
     def test_qpb_preflight_enforces_member_count_and_path_depth_before_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1352,7 +1396,10 @@ class TestVantaQpbAdapter(unittest.TestCase):
                     zf.writestr(f"empty_{idx}.txt", b"")
             dest_many = tmp_path / "dest_many"
             dest_many.mkdir()
-            with self.assertRaises(adapter.BundleVerificationError) as ctx_many:
+            with (
+                mock.patch.object(zipfile, "ZipFile", side_effect=AssertionError("too late")),
+                self.assertRaises(adapter.BundleVerificationError) as ctx_many,
+            ):
                 adapter._safe_extract_qpb_archive(many_qpb, dest_many)
             self.assertEqual(
                 (ctx_many.exception.code, ctx_many.exception.exit_code),
@@ -1392,6 +1439,44 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 wrapped_qpb, pubkey_path=None, require_signature=False
             )
             self.assertEqual(verified.verdict, "INTEGRITY_OK_UNSIGNED")
+
+    def test_zip_preflight_counts_real_headers_and_allows_exact_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.qpb"
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("MANIFEST.sha256", b"sample")
+                zf.writestr("data.txt", b"sample")
+                zf.comment = b"test archive"
+            original = path.read_bytes()
+            with mock.patch.object(adapter, "MAX_QPB_ARCHIVE_MEMBERS", 2):
+                adapter._preflight_member_count(io.BytesIO(original))
+            # A smaller declared count must not permit extra member allocations.
+            data = bytearray(original)
+            trailer = data.rindex(b"PK\x05\x06")
+            struct.pack_into("<HH", data, trailer + 8, 1, 1)
+            path.write_bytes(data)
+            with (
+                mock.patch.object(adapter, "MAX_QPB_ARCHIVE_MEMBERS", 1),
+                mock.patch.object(zipfile, "ZipFile", side_effect=AssertionError("too late")),
+                self.assertRaises(adapter.BundleVerificationError) as invalid,
+            ):
+                adapter._safe_extract_qpb_archive(path, Path(tmp) / "dest")
+            self.assertEqual(invalid.exception.code, "ARCHIVE_TOO_MANY_MEMBERS")
+
+    def test_wrapped_archive_rejects_sibling_files_and_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wrapped.qpb"
+            dest = Path(tmp) / "out"
+            dest.mkdir()
+            for name in ("other.txt", "other/nested.txt", "unused/", "second/MANIFEST.sha256"):
+                with self.subTest(sibling=name):
+                    with zipfile.ZipFile(path, "w") as zf:
+                        zf.writestr("bundle/MANIFEST.sha256", "sample")
+                        zf.writestr(name, b"")
+                    with self.assertRaises(adapter.BundleVerificationError) as invalid:
+                        adapter._safe_extract_qpb_archive(path, dest)
+                    self.assertEqual(invalid.exception.code, "MANIFEST_NOT_FOUND")
+                    self.assertEqual(list(dest.iterdir()), [])
 
     def test_qpb_rejects_embedded_nul_and_filename_normalization_in_orig_filename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1596,10 +1681,11 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 '{"r1": {"manifest_sha256": "a", "manifest_sha256": "b"}}',
                 '{"r1": {"environment": "stage", "environment": "prod"}}',
             ):
-                with self.subTest(data=data), self.assertRaises(adapter.BundleVerificationError) as cm:
+                with self.subTest(data=data):
                     path.write_text(data, encoding="utf-8")
-                    adapter._load_trusted_release_map(path)
-                self.assertEqual(cm.exception.code, "RELEASE_MAP_INVALID")
+                    with self.assertRaises(adapter.BundleVerificationError) as cm:
+                        adapter._load_trusted_release_map(path)
+                    self.assertEqual(cm.exception.code, "RELEASE_MAP_INVALID")
             path.write_text('{"r1":{"environment":"prod"}}', encoding="utf-8")
             self.assertEqual(adapter._load_trusted_release_map(path), {"r1": {"environment": "prod"}})
 
@@ -2056,6 +2142,67 @@ class TestVantaQpbAdapter(unittest.TestCase):
                     transport=lambda _r, _t: (200, oversized_raw),
                 )
 
+    def test_content_length_must_match_the_received_payload(self) -> None:
+        for header in ("4", "1", "0", "9" * 5000, "invalid"):
+            with self.subTest(length=header[:10]):
+                stream = io.BytesIO(b"{}")
+                stream.headers = {"Content-Length": header}
+                with self.assertRaises(adapter.VantaTransportError):
+                    adapter._read_bounded_response(stream, 12, "synthetic")
+                if len(header) > 100:
+                    self.assertEqual(stream.tell(), 0)
+        stream = io.BytesIO(b"{}")
+        stream.headers = {"Content-Length": "2"}
+        self.assertEqual(adapter._read_bounded_response(stream, 12, "synthetic"), b"{}")
+
+    def test_http_accepted_is_pending_until_confirmed(self) -> None:
+        for status, expected_status, expected_exit in (
+            (202, "pending", 5), (200, "synced", 0), (204, "synced", 0),
+        ):
+            with self.subTest(status=status):
+                result = adapter.push_vanta_custom_resources(
+                    access_token="fixture", custom_resource_id="cr-fixture",
+                    payload={"resources": []}, transport=lambda _r, _t, code=status: (code, b""),
+                )
+                self.assertEqual(result["status"], expected_status)
+                with (
+                    mock.patch.object(adapter, "verify_bundle_offline", return_value=_make_signed_summary()),
+                    mock.patch.object(adapter, "fetch_vanta_access_token", return_value={"access_token": "fixture"}),
+                    mock.patch.object(adapter, "push_vanta_custom_resources", return_value=result) as put,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    code = adapter.main(["--bundle", "synthetic", "--live"])
+                put.assert_called_once()
+                self.assertEqual(code, expected_exit)
+                self.assertEqual(json.loads(output.getvalue())["status"], expected_status)
+
+    def test_deep_json_returns_structured_errors(self) -> None:
+        body = b"[" * 10000 + b"]" * 10000
+        self.assertLess(len(body), adapter.MAX_VANTA_RESPONSE_BYTES)
+        # Some CPython versions decode arrays iteratively. Select the stdlib's
+        # recursive Python scanner so the same real input exercises this path.
+        with (
+            mock.patch.object(json.scanner, "make_scanner", json.scanner.py_make_scanner),
+            mock.patch.object(json, "_default_decoder", json.JSONDecoder()),
+        ):
+            with self.assertRaises(RecursionError):
+                json.loads(body)
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter.fetch_vanta_access_token(
+                    client_id="fixture", client_secret="fixture", transport=lambda _r, _t: (200, body),
+                )
+            with self.assertRaises(adapter.VantaTransportError):
+                adapter.push_vanta_custom_resources(
+                    access_token="fixture", custom_resource_id="cr-fixture",
+                    payload={"resources": []}, transport=lambda _r, _t: (200, body),
+                )
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "map.json"
+                path.write_bytes(body)
+                with self.assertRaises(adapter.BundleVerificationError) as invalid:
+                    adapter._load_trusted_release_map(path)
+                self.assertEqual(invalid.exception.code, "RELEASE_MAP_INVALID")
+
     def test_transport_wraps_interrupted_reads_and_http_exceptions_safely(self) -> None:
         class _InterruptingResponse:
             def __init__(self, exc_to_raise: BaseException) -> None:
@@ -2118,6 +2265,10 @@ class TestVantaQpbAdapter(unittest.TestCase):
                 self.assertNotIn(secret_snippet, msg)
                 self.assertNotIn(secret_snippet, repr(ctx.exception))
                 self.assertIsNone(ctx.exception.__cause__)
+                self.assertTrue(ctx.exception.__context__ is None or ctx.exception.__suppress_context__)
+                formatted = "".join(traceback.format_exception(ctx.exception))
+                self.assertNotIn(secret_snippet, formatted)
+                self.assertNotIn("synthetic-resource-id-999", formatted)
 
         # HTTPException raised during opener.open itself is also wrapped and sanitized.
         with mock.patch.object(
@@ -2130,3 +2281,7 @@ class TestVantaQpbAdapter(unittest.TestCase):
         self.assertNotIn("BAD_STATUS_DETAIL", str(ctx_open.exception))
         self.assertNotIn("synthetic-resource-id-999", str(ctx_open.exception))
         self.assertIsNone(ctx_open.exception.__cause__)
+        self.assertTrue(ctx_open.exception.__context__ is None or ctx_open.exception.__suppress_context__)
+        formatted = "".join(traceback.format_exception(ctx_open.exception))
+        self.assertNotIn("BAD_STATUS_DETAIL", formatted)
+        self.assertNotIn("synthetic-resource-id-999", formatted)

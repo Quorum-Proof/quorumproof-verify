@@ -15,7 +15,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 ROOT = Path(__file__).resolve().parents[1]
 PINNED_ACTION_RE = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
@@ -179,8 +179,24 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         for step in (sync_step, local_val_step, pub_val_step, upload_step, download_step):
             self.assertIs(step.get("continue-on-error", False), False)
 
-        self.assertIn("python3 -I scripts/validate_mcp_manifests.py", local_val_step["run"])
-        self.assertIn("./mcp-publisher validate server.json", pub_val_step["run"])
+        self.assertEqual(self.workflow["jobs"]["publish"]["concurrency"], {
+            "group": "qp-mcp-publish-${{ github.ref }}", "cancel-in-progress": False,
+        })
+        self.assertEqual(local_val_step["run"].splitlines(), [
+            "set -euo pipefail",
+            'digest="$(sha256sum server.json | cut -c1-64)"',
+            "python3 -I scripts/validate_mcp_manifests.py",
+            """printf '%s  %s\\n' "$digest" server.json | sha256sum -c -""",
+            """printf 'digest=%s\\n' "$digest" >> "$GITHUB_OUTPUT" """.rstrip(),
+        ])
+        self.assertEqual(pub_val_step["run"].splitlines(), [
+            "set -euo pipefail",
+            '[[ "$LOCAL_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1',
+            """printf '%s  %s\\n' "$LOCAL_DIGEST" server.json | sha256sum -c -""",
+            "./mcp-publisher validate server.json",
+            """printf '%s  %s\\n' "$LOCAL_DIGEST" server.json | sha256sum -c -""",
+            """printf 'digest=%s\\n' "$LOCAL_DIGEST" >> "$GITHUB_OUTPUT" """.rstrip(),
+        ])
         self.assertEqual(upload_step["with"]["name"], "validated-server-json")
         self.assertEqual(upload_step["with"]["path"], "server.json")
         self.assertEqual(upload_step["with"]["if-no-files-found"], "error")
@@ -193,7 +209,9 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _sync_body(source + "PY # not the delimiter\n")
 
-    def _exercise_gate(self, script, answers, *, publish=False, digest=None):
+    registry_manifest: ClassVar[dict[str, str]] = {"name": "io.github.Quorum-Proof/quorumproof-verify", "version": "1.2.3"}
+
+    def _exercise_gate(self, script, answers, *, publish=False, digest=None, registry=None, publisher_exit=0):
         """Use only fixtures for GitHub and publication. No system CLI is on PATH."""
         jq, sha = shutil.which("jq"), shutil.which("sha256sum")
         if not (BASH_BIN and jq and sha):
@@ -206,7 +224,12 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             (tools / "sha256sum").symlink_to(sha)
             version = "refs/tags/v1.2.3"
             (work / "validated-manifest").mkdir()
-            data = b"{}"
+            data = json.dumps(self.registry_manifest).encode()
+            if registry is None:
+                registry = [(404, {"status": 404}), (200, {"server": self.registry_manifest})]
+            (work / "lookups").write_text("0")
+            for i, (status, body) in enumerate(registry):
+                (work / f"lookup{i}").write_text(f"{json.dumps(body)}\n{status}" if status else "")
             (work / "validated-manifest/server.json").write_bytes(data)
             for i, (endpoint, response) in enumerate(answers):
                 (work / f"endpoint{i}").write_text(f"repos/owner/repo/{endpoint}")
@@ -216,9 +239,24 @@ class TestPublishMcpRegistryWorkflow(unittest.TestCase):
             _make_executable(work / "mcp-publisher", """#!/bin/bash
 [[ "$#" == 2 && "$1" == publish && "$2" == validated-manifest/server.json ]] || exit 91
 printf done > published
+printf 'publish\\n' >> events
+exit "$PUBLISHER_EXIT"
+
 """)
             # Shell builtins avoid exposing real gh, sleep or publisher binaries.
             harness = """
+curl() {
+  local n
+  n="$(<lookups)"
+  printf 'lookup\\n' >> events
+  [[ "$1" == --disable && "$2" == --silent && "$3" == --show-error ]] || return 94
+  [[ "$4" == --proto && "$5" == '=https' && "$6" == --connect-timeout && "$7" == 5 ]] || return 95
+  [[ "$8" == --max-time && "$9" == 15 && -f "lookup$n" ]] || return 96
+  [[ "${!#}" == 'https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Quorum-Proof%2Fquorumproof-verify/versions/1.2.3' ]] || return 97
+  printf '%s' "$((n+1))" > lookups
+  [[ -s "lookup$n" ]] || return 98
+  printf '%s' "$(<"lookup$n")"
+}
 gh() {
   local n
   n="$(<calls)"
@@ -236,6 +274,7 @@ sleep() {
                 [BASH_BIN, "-c", harness + script], cwd=work, capture_output=True,
                 text=True, timeout=15, check=False,
                 env={
+                    "PUBLISHER_EXIT": str(publisher_exit),
                     "PATH": str(tools), "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "1" * 40,
                     "GITHUB_REF": version, "GITHUB_EVENT_NAME": "push", "TAG_CREATED": "true",
                     "TAG_DELETED": "false", "TAG_PROTECTED": "true", "DRY_RUN": "false",
@@ -294,7 +333,7 @@ sleep() {
         for responses in ([lookup(commit)], [lookup(tag), annotated]):
             self.assertEqual(
                 self._exercise_gate(script, responses, publish=True),
-                (0, len(responses), ["api"] * len(responses)),
+                (0, len(responses), ["lookup"] + ["api"] * len(responses) + ["publish", "lookup"]),
             )
         for responses in ([], [lookup(tag)], [lookup(dict(commit, sha="3" * 40))], [lookup(dict(commit, type="tree"))]):
             self.assertNotEqual(self._exercise_gate(script, responses)[0], 0)
@@ -304,6 +343,42 @@ sleep() {
                     script, [lookup(commit)], digest=bad_digest, publish=False
                 )
                 self.assertNotEqual(rc, 0)
+
+    def test_tag_retries_compare_the_exact_registry_manifest(self):
+        script = self.pub_steps[-1]["run"]
+        tag = [("git/ref/tags/v1.2.3", {
+            "ref": "refs/tags/v1.2.3", "object": {"type": "commit", "sha": "1" * 40},
+        })]
+        published = {"server": self.registry_manifest, "_meta": {"ignored": "registry metadata"}}
+        present = (200, published)
+        missing = (404, {"status": 404})
+        conflict = (200, {"server": dict(self.registry_manifest, description="different")})
+        self.assertEqual(
+            self._exercise_gate(script, tag, registry=[present]),
+            (0, 1, ["lookup", "api"]),
+        )
+        for refusal in (conflict, (200, {}), (404, {}), (503, {}), (301, {}), (0, {})):
+            with self.subTest(refusal=refusal):
+                rc, calls, events = self._exercise_gate(script, tag, registry=[refusal])
+                self.assertNotEqual(rc, 0)
+                self.assertEqual((calls, events), (0, ["lookup"]))
+        rc, calls, events = self._exercise_gate(
+            script, tag, registry=[missing, missing, present], publish=True,
+        )
+        self.assertEqual((rc, calls), (0, 1))
+        self.assertEqual(events, ["lookup", "api", "publish", "lookup", "sleep:3", "lookup"])
+        rc, _, events = self._exercise_gate(script, tag, registry=[missing] * 4, publish=True)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(events, ["lookup", "api", "publish", "lookup", "sleep:3",
+                                  "lookup", "sleep:6", "lookup"])
+        rc, _, events = self._exercise_gate(script, tag, registry=[missing, conflict], publish=True)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(events, ["lookup", "api", "publish", "lookup"])
+        rc, _, events = self._exercise_gate(
+            script, tag, registry=[missing, present], publish=True, publisher_exit=1,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(events, ["lookup", "api", "publish"])
 
     def test_sync_rejects_symlinked_server_json_and_writes_atomically(self) -> None:
         if sys.version_info < (3, 11):
@@ -540,7 +615,20 @@ sleep() {
                     oci_identifier=bad_id,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_id!r}")
+                if "@sha256:" in bad_id and not bad_id.endswith("not-a-valid-digest"):
+                    self.assertIn("does not support digest-qualified OCI references", proc.stderr)
                 self.assertEqual(json.dumps(doc, indent=2) + "\n", orig_text)
+
+
+
+def _expected_install_args(action_root: str, package: str) -> list[str]:
+    """Two independent commands, recorded in their actual execution order."""
+    opts = ["-I", "-m", "pip", "install", "--isolated", "--disable-pip-version-check", "--no-input", "--quiet"]
+    return [
+        *opts, "--only-binary=:all:", "--require-hashes", "-r",
+        f"{action_root}/.github/action/requirements.lock",
+        *opts, "--no-deps", "--no-build-isolation", package,
+    ]
 
 
 class TestCompositeActionAndCiWorkflow(unittest.TestCase):
@@ -601,7 +689,7 @@ cat > "$dst" <<'PYTHON'
 set -euo pipefail
 if [[ "${1:-}" == -I && "${2:-}" == -m && "${3:-}" == pip ]]; then
   printf '%s\0' "$PWD" "${PIP_CONFIG_FILE:-}" "${PIP_TARGET:-}" "${PIP_USER:-}" "${PIP_PREFIX:-}" "${VIRTUAL_ENV:-}" > "$CAPTURE_META"
-  printf '%s\0' "$@" > "$CAPTURE_PIP"
+  printf '%s\0' "$@" >> "$CAPTURE_PIP"
 elif [[ "${1:-}" == -I && "${2:-}" == -c ]]; then
   printf '%s\0' "$@" > "$CAPTURE_CHECK"
 else
@@ -672,18 +760,7 @@ chmod +x "$dst"
                     pip_argv = [x.decode("utf-8") for x in raw_pip[:-1].split(b"\0")]
                     self.assertEqual(
                         pip_argv,
-                        [
-                            "-I",
-                            "-m",
-                            "pip",
-                            "install",
-                            "--isolated",
-                            "--disable-pip-version-check",
-                            "--no-input",
-                            "--quiet",
-                            expected,
-                            "cryptography>=41",
-                        ],
+                        _expected_install_args(env["GITHUB_ACTION_PATH"], expected),
                     )
                     raw_check = capture_check.read_bytes()
                     self.assertTrue(raw_check.endswith(b"\0"))
@@ -743,10 +820,10 @@ if [[ "$1" == "-I" && "$2" == "-m" && "$3" == "venv" ]]; then
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "pip" ]]; then
-  printf '%s\\0' "$@" > "{pip_log}"
-  printf '%s\\0' "${{PIP_CONFIG_FILE:-}}" "${{PIP_TARGET:-}}" "${{PIP_USER:-}}" "${{PIP_PREFIX:-}}" "${{VIRTUAL_ENV:-}}" > "{env_log}"
+  printf '%s\\0' "$@" >> "$CAPTURE_PIP"
+  printf '%s\\0' "${{PIP_CONFIG_FILE:-}}" "${{PIP_TARGET:-}}" "${{PIP_USER:-}}" "${{PIP_PREFIX:-}}" "${{VIRTUAL_ENV:-}}" > "$CAPTURE_ENV"
 elif [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-c" ]]; then
-  printf '%s\\0' "$@" > "{check_log}"
+  printf '%s\\0' "$@" > "$CAPTURE_CHECK"
 else
   echo "Unexpected venv python args: $*" >&2
   exit 97
@@ -764,6 +841,9 @@ exit 98
                     "RUNNER_OS": runner_os,
                     "RUNNER_TEMP": str(runner_temp),
                     "GITHUB_ACTION_PATH": str(action_dir),
+                    "CAPTURE_PIP": str(pip_log),
+                    "CAPTURE_ENV": str(env_log),
+                    "CAPTURE_CHECK": str(check_log),
                     "GITHUB_OUTPUT": str(gh_out),
                     "QP_PACKAGE_SOURCE": "",
                     "PIP_TARGET": str(root / "redirected-target"),
@@ -790,18 +870,7 @@ exit 98
                 pip_argv = [arg.decode("utf-8") for arg in raw_pip[:-1].split(b"\0")]
                 self.assertEqual(
                     pip_argv,
-                    [
-                        "-I",
-                        "-m",
-                        "pip",
-                        "install",
-                        "--isolated",
-                        "--disable-pip-version-check",
-                        "--no-input",
-                        "--quiet",
-                        str(action_dir),
-                        "cryptography>=41",
-                    ],
+                    _expected_install_args(env["GITHUB_ACTION_PATH"], str(action_dir)),
                 )
                 raw_env = env_log.read_bytes()
                 self.assertTrue(raw_env.endswith(b"\0"))
@@ -855,7 +924,7 @@ exit 98
                         zf.write(item, f"quorumproof_verify/{item.relative_to(src_root).as_posix()}")
 
             # Synthetic offline pip engine using only stdlib + preinstalled local cryptography copy.
-            fake_pip_py = root / "fake_pip.py"
+            fake_pip_py = root / "fake pip $fixture.py"
             fake_pip_py.write_text(
                 """import os, pathlib, shutil, sys, zipfile
 
@@ -877,7 +946,24 @@ else:
 if os.environ.get("PIP_CONFIG_FILE") != "/dev/null":
     raise SystemExit(f"Expected PIP_CONFIG_FILE=/dev/null, got {os.environ.get('PIP_CONFIG_FILE')!r}")
 
-pkg_spec = reqs[0]
+if "--require-hashes" in args:
+    assert "--only-binary=:all:" in args
+    lock = pathlib.Path(args[args.index("-r") + 1])
+    assert lock == pathlib.Path(os.environ["GITHUB_ACTION_PATH"]) / ".github/action/requirements.lock"
+    assert any(line.startswith("cryptography==") for line in lock.read_text().splitlines())
+    if mode != "omit_cryptography":
+        for entry in crypto_sp.iterdir():
+            if not entry.name.lower().startswith(("cryptography", "cffi", "pycparser", "_cffi_backend")):
+                continue
+            target = dest / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True)
+            elif entry.is_file():
+                shutil.copy2(entry, target)
+    sys.exit(0)
+
+assert "--no-deps" in args and "--no-build-isolation" in args
+pkg_spec, = reqs
 spec_path = pathlib.Path(pkg_spec.split("[", 1)[0])
 if mode == "symlink_outside":
     outside_pkg = pathlib.Path(os.environ["FAKE_OUTSIDE_DEST"]) / "quorumproof_verify"
@@ -893,41 +979,30 @@ elif spec_path.is_file() and spec_path.suffix == ".whl":
 else:
     raise SystemExit(f"Unsupported synthetic package source: {pkg_spec!r}")
 
-# Install cryptography ONLY when explicitly requested as a requirement (or extra) and not suppressed.
-has_crypto_req = any(r.startswith("cryptography") or "[cryptography]" in r for r in reqs)
-if has_crypto_req and mode != "omit_cryptography":
-    for entry in crypto_sp.iterdir():
-        lname = entry.name.lower()
-        if any(k in lname for k in ("cryptography", "cffi", "pycparser", "_cffi_backend")):
-            target = dest / entry.name
-            if entry.is_dir():
-                shutil.copytree(entry, target, dirs_exist_ok=True)
-            elif entry.is_file():
-                shutil.copy2(entry, target)
 """,
                 encoding="utf-8",
             )
 
             _make_executable(
                 fake_bin / "python3",
-                f"""#!/usr/bin/env bash
+                """#!/usr/bin/env bash
 set -euo pipefail
-if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "venv" ]]; then
+if [[ "${1:-}" == "-I" && "${2:-}" == "-m" && "${3:-}" == "venv" ]]; then
   venv_dir="$4"
-  "{sys.executable}" -I -m venv --without-pip "${{venv_dir}}"
-  mv "${{venv_dir}}/bin/python" "${{venv_dir}}/bin/python.real"
-  cat > "${{venv_dir}}/bin/python" <<'WRAPPER'
+  "$FIXTURE_PYTHON" -I -m venv --without-pip "${venv_dir}"
+  mv "${venv_dir}/bin/python" "${venv_dir}/bin/python.real"
+  cat > "${venv_dir}/bin/python" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${{1:-}}" == "-I" && "${{2:-}}" == "-m" && "${{3:-}}" == "pip" ]]; then
-  exec "{sys.executable}" -I "{fake_pip_py}" "${{0%/bin/python}}" "{crypto_site_packages}" "$@"
+if [[ "${1:-}" == "-I" && "${2:-}" == "-m" && "${3:-}" == "pip" ]]; then
+  exec "$FIXTURE_PYTHON" -I "$FIXTURE_PIP" "${0%/bin/python}" "$FIXTURE_CRYPTO" "$@"
 fi
-exec "${{0}}.real" "$@"
+exec "${0}.real" "$@"
 WRAPPER
-  chmod +x "${{venv_dir}}/bin/python"
+  chmod +x "${venv_dir}/bin/python"
   exit 0
 fi
-exec "{sys.executable}" "$@"
+exec "$FIXTURE_PYTHON" "$@"
 """,
             )
 
@@ -942,6 +1017,9 @@ exec "{sys.executable}" "$@"
                 "PIP_PREFIX": str(outside_target),
                 "VIRTUAL_ENV": str(outside_target),
                 "FAKE_OUTSIDE_DEST": str(outside_target),
+                "FIXTURE_PYTHON": sys.executable,
+                "FIXTURE_PIP": str(fake_pip_py),
+                "FIXTURE_CRYPTO": str(crypto_site_packages),
             }
 
             # 1. Both a plain local directory and a plain wheel install cryptography independently
@@ -1051,13 +1129,13 @@ exec "{sys.executable}" "$@"
             )
             _make_executable(
                 fake_bin / "python",
-                f"""#!/usr/bin/env bash
+                """#!/usr/bin/env bash
 if [[ "$2" == "-c" ]]; then
-  "{sys.executable}" "$@" || exit $?
+  "$FIXTURE_PYTHON" "$@" || exit $?
   printf '\\r\\n' || exit $?
   printf '1' >> "$CRLF_MARKER"
 else
-  exec "{sys.executable}" "$@"
+  exec "$FIXTURE_PYTHON" "$@"
 fi
 """,
             )
@@ -1080,6 +1158,7 @@ pathlib.Path({str(capture_path)!r}).write_text(
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_ACTION_PATH": str(action_dir),
                 "CRLF_MARKER": str(crlf_marker),
+                "FIXTURE_PYTHON": sys.executable,
                 "QP_BUNDLE_DIR": "bundle",
                 "QP_PUBKEY": "key.pem",
                 "QP_ALLOW_LEGACY_SIG": "false",
