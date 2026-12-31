@@ -33,7 +33,6 @@ from .crypto import (
     required_file,
     sha256_at,
     sha256_bytes,
-    skipped_by_default,
     walk_regular_files,
 )
 from .rounding import compare_rounding_values
@@ -218,14 +217,13 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
             if actual != expected:
                 mismatches.append({"file": name, "expected": expected, "actual": actual})
 
-        present_files = walk_regular_files(
+        present_files, not_checked = walk_regular_files(
             root_fd,
             excludes=(),
             extra_skip_relpaths=[MANIFEST, ENVELOPE, LEGACY_SIGNATURE],
             skip_folded_inodes=[],
             default_excludes=not fail_on_extra,
         )
-        not_checked = [] if fail_on_extra else skipped_by_default(root_fd)
         extra_files = sorted(set(present_files) - set(entries))
     finally:
         os.close(root_fd)

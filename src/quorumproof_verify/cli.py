@@ -33,7 +33,6 @@ from .crypto import (
     sha256_at,
     sha256_at_with_size,
     sha256_bytes,
-    skipped_by_default,
     verify_signature,
     verify_slh_dsa_signature,
     walk_regular_files,
@@ -464,7 +463,7 @@ def _manifest_create(args: argparse.Namespace) -> int:
                     ino = _target_inode(target)
                     if ino is not None:
                         skip_folded_inodes.append((fold_relpath(rel), ino))
-        files = walk_regular_files(
+        files, left_out = walk_regular_files(
             root_fd,
             excludes=args.exclude or (),
             extra_skip_relpaths=skip_rels,
@@ -474,7 +473,6 @@ def _manifest_create(args: argparse.Namespace) -> int:
             raise CliError(
                 "MANIFEST_EMPTY", "No regular files found to include in manifest"
             )
-        left_out = skipped_by_default(root_fd, args.exclude or ())
         lines: list[str] = []
         for rel in files:
             if is_unsafe_manifest_path(rel):
@@ -582,14 +580,13 @@ def _manifest_verify(args: argparse.Namespace) -> int:
                     if ino is not None:
                         skip_folded_inodes.append((fold_relpath(rel), ino))
         refuse_extra = args.strict or args.fail_on_extra
-        present_files = walk_regular_files(
+        present_files, not_checked = walk_regular_files(
             root_fd,
             excludes=args.exclude or (),
             extra_skip_relpaths=skip_rels,
             skip_folded_inodes=skip_folded_inodes,
             default_excludes=not refuse_extra,
         )
-        not_checked = [] if refuse_extra else skipped_by_default(root_fd, args.exclude or ())
         extra_files = sorted(set(present_files) - set(entries))
         if extra_files and refuse_extra:
             preview = ", ".join(extra_files[:5])
