@@ -1,0 +1,83 @@
+name: Security & Static Analysis
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '25 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: security-analysis-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  static-analysis:
+    name: Lint, SAST, Warnings & Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check bytecode compilation with warnings as errors
+        run: python -W error -m compileall -q src tests
+
+      - name: Install analysis tools and run Ruff + Bandit + pytest (-Wd)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[cryptography]" "pytest==8.3.5" "ruff==0.17.8" "bandit==1.9.4"
+          ruff check --select E9,F63,F7,F82,B,S src
+          bandit -r src -q
+          python -Wd -m pytest -q
+
+      - name: Audit runtime and optional cryptography dependencies with pip-audit
+        run: |
+          python -m venv /tmp/audit-runtime
+          /tmp/audit-runtime/bin/pip install --upgrade pip
+          /tmp/audit-runtime/bin/pip install ".[cryptography]"
+          python -m venv /tmp/audit-tool
+          /tmp/audit-tool/bin/pip install "pip-audit==2.10.1"
+          /tmp/audit-runtime/bin/pip freeze > /tmp/audit-requirements.txt
+          /tmp/audit-tool/bin/pip-audit -r /tmp/audit-requirements.txt --no-deps
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
