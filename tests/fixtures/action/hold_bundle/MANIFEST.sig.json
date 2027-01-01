@@ -1,0 +1,12 @@
+{
+  "schema": "quorumproof.sig-envelope/2",
+  "purpose": "quorumproof.manifest.v2",
+  "manifest_sha256": "71ae5f05325da3d9ca5661f0c77f837b4cfecd7bf0fcdd8d5490d1542eb849f4",
+  "signatures": [
+    {
+      "alg": "ed25519",
+      "key_id": "ed25519:0152e9cc3b0912af",
+      "sig_b64": "rbsfdy+7S96K7t3LuG80JFrWNsLXu8ykWUEhPSY6xhDjl6gVIcKin4TH3k1rbwGyu7Tj6TIBp+xb62X1UR5VAg=="
+    }
+  ]
+}

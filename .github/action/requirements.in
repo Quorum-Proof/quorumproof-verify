@@ -1,0 +1,10 @@
+# Build and signature dependencies only. Pin every transitive requirement.
+# Use scripts/lock_action_dependencies.py to apply the seven-day release delay.
+packaging==26.4
+setuptools==84.2.1
+wheel==0.48.0
+cffi==2.1.1
+cryptography==51.0.1
+pycparser==3.11 ; python_version < "3.11"
+pycparser==3.12 ; python_version >= "3.11"
+typing-extensions==4.16.0 ; python_version < "3.11"

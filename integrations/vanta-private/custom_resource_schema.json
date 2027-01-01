@@ -1,0 +1,54 @@
+{
+  "schemaName": "QuorumProofReleaseEvidenceBundle",
+  "integrationType": "private",
+  "description": "Offline-verified SHA-256 and Ed25519 QuorumProof release evidence bundle mapped to PCAOB AS 2201, SOX 404 ITGC, and SOC 2 CC8.1. The adapter reports release evidence only. Framework compliance remains unassessed.",
+  "customPropertiesSchema": {
+    "verdict": { "type": "STRING", "required": true },
+    "releaseApproved": { "type": "BOOLEAN", "required": true },
+    "signatureVerified": { "type": "BOOLEAN", "required": true },
+    "bundleManifestSha256": { "type": "STRING", "required": true },
+    "chainHeadSha256": { "type": "STRING", "required": true },
+    "sourceSnapshotSha256": { "type": "STRING", "required": false },
+    "scenario": { "type": "STRING", "required": true },
+    "environment": { "type": "STRING", "required": true },
+    "releaseRef": { "type": "STRING", "required": true },
+    "evaluatedAtUtc": { "type": "STRING", "required": false },
+    "totalChecks": { "type": "NUMBER", "required": true },
+    "matchedChecks": { "type": "NUMBER", "required": true },
+    "driftChecks": { "type": "NUMBER", "required": true },
+    "netDeltaCents": { "type": "NUMBER", "required": true },
+    "absDeltaCents": { "type": "NUMBER", "required": true },
+    "failedRecordIds": { "type": "STRING_ARRAY", "required": true },
+    "llmCallsInVerdictPath": { "type": "NUMBER", "required": true },
+    "controlFrameworks": { "type": "STRING_ARRAY", "required": true },
+    "mappedControls": { "type": "STRING_ARRAY", "required": true },
+    "controlAssessment": { "type": "STRING", "required": true },
+    "pcaobAs2201Compliant": { "type": "BOOLEAN", "required": false },
+    "sox404ItgcCompliant": { "type": "BOOLEAN", "required": false },
+    "soc2Cc81Compliant": { "type": "BOOLEAN", "required": false }
+  },
+  "recommendedVantaCustomTests": [
+    {
+      "name": "PCAOB AS 2201 / SOX 404 ITGC Release Evidence Signed and Zero-Drift",
+      "controls": ["PCAOB-AS-2201", "SOX-404-ITGC"],
+      "scope": {
+        "requireTrustedDeploymentMetadata": true,
+        "environment": "expectedProductionEnvironment",
+        "releaseRef": "expectedReleaseRef",
+        "failWhenBindingMissing": true
+      },
+      "passCondition": "verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND failedRecordIds == [] AND netDeltaCents == 0 AND absDeltaCents == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
+    },
+    {
+      "name": "SOC 2 CC8.1 Production Change Verification Gate",
+      "controls": ["SOC2-CC8.1"],
+      "scope": {
+        "requireTrustedDeploymentMetadata": true,
+        "environment": "expectedProductionEnvironment",
+        "releaseRef": "expectedReleaseRef",
+        "failWhenBindingMissing": true
+      },
+      "passCondition": "verdict == 'PASS_READY_FOR_RELEASE' AND releaseApproved == true AND signatureVerified == true AND totalChecks > 0 AND matchedChecks == totalChecks AND driftChecks == 0 AND failedRecordIds == [] AND netDeltaCents == 0 AND absDeltaCents == 0 AND llmCallsInVerdictPath == 0 AND environment != '' AND releaseRef != '' AND environment == expectedProductionEnvironment AND releaseRef == expectedReleaseRef"
+    }
+  ]
+}

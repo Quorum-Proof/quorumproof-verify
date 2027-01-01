@@ -1,0 +1,505 @@
+name: Publish to Official MCP Registry (GitHub OIDC)
+
+# Uses GitHub Actions OIDC (`id-token: write` + `mcp-publisher login github-oidc`)
+# to publish under `io.github.Quorum-Proof/quorumproof-verify`.
+# Explicitly avoids interactive GitHub organization OAuth login bug #1468.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate server.json without publishing"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.16
+    outputs:
+      manifest_digest: ${{ steps.validated.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Sync server.json version from Git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          python3 -I - "${GITHUB_REF}" <<'PY'
+          import json
+          import ipaddress
+          import os
+          import pathlib
+          import re
+          import stat
+          import sys
+          import tempfile
+          import tomllib
+
+          SEMVER_RE = re.compile(
+              r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+              r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+              r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+          OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+          OCI_PATH_SEG_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
+          OCI_DIGEST_RE = re.compile(r"^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[0-9a-fA-F]{32,}$")
+          HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+          IPV6_HOST_RE = re.compile(r"^\[[0-9a-fA-F:]+\]$")
+          PORT_RE = re.compile(r"^[1-9][0-9]*$")
+
+          def _validate_registry(registry: str) -> None:
+              if not registry:
+                  raise ValueError("OCI registry component is empty")
+              host = registry
+              port_str = None
+              if registry.startswith("["):
+                  end_bracket = registry.find("]")
+                  if end_bracket < 0:
+                      raise ValueError(f"Malformed IPv6 OCI registry: {registry!r}")
+                  host = registry[: end_bracket + 1]
+                  rem = registry[end_bracket + 1 :]
+                  if rem:
+                      if not rem.startswith(":"):
+                          raise ValueError(f"Malformed OCI registry port: {registry!r}")
+                      port_str = rem[1:]
+                  ipaddress.IPv6Address(host[1:-1])
+                  if not IPV6_HOST_RE.fullmatch(host):
+                      raise ValueError(f"Invalid IPv6 OCI registry host: {registry!r}")
+              else:
+                  if registry.count(":") > 1:
+                      raise ValueError(f"Malformed OCI registry with multiple colons: {registry!r}")
+                  if ":" in registry:
+                      host, port_str = registry.split(":", 1)
+                  if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+                      raise ValueError(f"Invalid OCI registry host: {registry!r}")
+                  if not all(HOST_LABEL_RE.fullmatch(lbl) for lbl in host.split(".")):
+                      raise ValueError(f"Invalid OCI registry host label: {registry!r}")
+              if port_str is not None:
+                  if not PORT_RE.fullmatch(port_str) or not (1 <= int(port_str) <= 65535):
+                      raise ValueError(f"Invalid OCI registry port: {registry!r}")
+
+          def parse_oci_reference(ref: str) -> tuple[str, str | None, str | None]:
+              if not isinstance(ref, str) or not ref or any(ch.isspace() or ord(ch) < 32 for ch in ref):
+                  raise ValueError(f"Invalid OCI reference: {ref!r}")
+              if ref.count("@") > 1:
+                  raise ValueError(f"OCI reference contains multiple '@' separators: {ref!r}")
+              digest = None
+              name_and_tag = ref
+              if "@" in ref:
+                  name_and_tag, digest = ref.split("@", 1)
+                  if not OCI_DIGEST_RE.fullmatch(digest):
+                      raise ValueError(f"Invalid OCI digest in reference: {ref!r}")
+              if not name_and_tag or name_and_tag.startswith("/") or name_and_tag.endswith("/") or "//" in name_and_tag:
+                  raise ValueError(f"Invalid OCI repository path: {ref!r}")
+
+              slash_idx = name_and_tag.rfind("/")
+              prefix = name_and_tag[: slash_idx + 1] if slash_idx >= 0 else ""
+              last_seg = name_and_tag[slash_idx + 1 :] if slash_idx >= 0 else name_and_tag
+
+              tag = None
+              if ":" in last_seg:
+                  if last_seg.count(":") > 1:
+                      raise ValueError(f"Malformed OCI tag separator in reference: {ref!r}")
+                  last_name, tag = last_seg.split(":", 1)
+                  if not last_name or not tag or not OCI_TAG_RE.fullmatch(tag):
+                      raise ValueError(f"Invalid OCI tag in reference: {ref!r}")
+                  repository = prefix + last_name
+              else:
+                  repository = name_and_tag
+
+              parts = repository.split("/")
+              if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+                  _validate_registry(parts[0])
+                  path_parts = parts[1:]
+              else:
+                  path_parts = parts
+              if not path_parts or not all(OCI_PATH_SEG_RE.fullmatch(seg) for seg in path_parts):
+                  raise ValueError(f"Invalid OCI repository name segment in reference: {ref!r}")
+              return repository, tag, digest
+
+          def rewrite_oci_identifier(ref: str, new_tag: str) -> str:
+              repository, _tag, digest = parse_oci_reference(ref)
+              if digest is not None:
+                  raise ValueError(
+                      f"Automatic Git tag synchronization does not support digest-qualified OCI references ({ref!r})"
+                  )
+              if not OCI_TAG_RE.fullmatch(new_tag):
+                  raise ValueError(f"Release version {new_tag!r} is not a valid OCI tag")
+              return f"{repository}:{new_tag}"
+
+          def read_regular_utf8(path: pathlib.Path) -> tuple[str, os.stat_result]:
+              lst = path.lstat()
+              if not stat.S_ISREG(lst.st_mode):
+                  raise ValueError(f"{path.name} must be a regular file, not a symlink or special file")
+              flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+              if hasattr(os, "O_NONBLOCK"):
+                  flags |= os.O_NONBLOCK
+              if hasattr(os, "O_BINARY"):
+                  flags |= os.O_BINARY
+              fd = os.open(path, flags)
+              try:
+                  fst = os.fstat(fd)
+                  if not stat.S_ISREG(fst.st_mode):
+                      raise ValueError(f"{path.name} must be a regular file")
+                  if (os.name == "posix" or (lst.st_ino and fst.st_ino)) and (
+                      fst.st_dev,
+                      fst.st_ino,
+                  ) != (lst.st_dev, lst.st_ino):
+                      raise ValueError(f"{path.name} changed while opening")
+                  with os.fdopen(fd, "rb") as reader:
+                      fd = -1
+                      return reader.read().decode("utf-8"), fst
+              finally:
+                  if fd >= 0:
+                      os.close(fd)
+
+          def atomic_replace_regular_utf8(
+              path: pathlib.Path, content: str, orig_stat: os.stat_result
+          ) -> None:
+              checkout_dir = pathlib.Path.cwd().resolve()
+              if path.is_absolute() or len(path.parts) != 1 or path.name in ("", ".", ".."):
+                  raise ValueError(f"Refusing to rewrite manifest outside checkout root: {str(path)!r}")
+              target = checkout_dir / path.name
+              if target.parent != checkout_dir:
+                  raise ValueError(f"Manifest target {str(target)!r} escapes checkout directory")
+              data = content.encode("utf-8")
+              tmp_fd, tmp_name = tempfile.mkstemp(
+                  prefix=f".{path.name}.",
+                  suffix=".tmp",
+                  dir=checkout_dir,
+              )
+              tmp_path = pathlib.Path(tmp_name)
+              try:
+                  with os.fdopen(tmp_fd, "wb") as writer:
+                      tmp_fd = -1
+                      writer.write(data)
+                      writer.flush()
+                      os.fsync(writer.fileno())
+                      if hasattr(os, "fchmod"):
+                          os.fchmod(writer.fileno(), stat.S_IMODE(orig_stat.st_mode))
+                  cur_lstat = target.lstat()
+                  if not stat.S_ISREG(cur_lstat.st_mode):
+                      raise ValueError(f"{path.name} must remain a regular file before replacement")
+                  if (os.name == "posix" or (orig_stat.st_ino and cur_lstat.st_ino)) and (
+                      cur_lstat.st_dev,
+                      cur_lstat.st_ino,
+                  ) != (orig_stat.st_dev, orig_stat.st_ino):
+                      raise ValueError(f"{path.name} changed before atomic replacement")
+                  os.replace(tmp_path, target)
+              except BaseException:
+                  if tmp_fd >= 0:
+                      os.close(tmp_fd)
+                  try:
+                      tmp_path.unlink(missing_ok=True)
+                  except OSError:
+                      pass
+                  raise
+
+          git_ref = sys.argv[1]
+          if not git_ref.startswith("refs/tags/v"):
+              raise ValueError(f"Expected Git tag ref starting with 'refs/tags/v', got {git_ref!r}")
+          ver = git_ref.removeprefix("refs/tags/v")
+          if not SEMVER_RE.fullmatch(ver):
+              raise ValueError(f"Git tag version {ver!r} from {git_ref!r} is not valid SemVer")
+
+          pyproject_path = pathlib.Path("pyproject.toml")
+          pyproject_text, _ = read_regular_utf8(pyproject_path)
+          pyproject = tomllib.loads(pyproject_text)
+          project = pyproject.get("project")
+          if not isinstance(project, dict) or not isinstance(project.get("version"), str):
+              raise ValueError("pyproject.toml is missing string [project].version")
+          pkg_ver = project["version"]
+          if not SEMVER_RE.fullmatch(pkg_ver):
+              raise ValueError(f"pyproject.toml [project].version {pkg_ver!r} is not valid SemVer")
+          if ver != pkg_ver:
+              raise ValueError(
+                  f"Git tag version {ver!r} does not match pyproject.toml [project].version {pkg_ver!r}"
+              )
+
+          path = pathlib.Path("server.json")
+          server_text, server_stat = read_regular_utf8(path)
+          doc = json.loads(server_text)
+          if not isinstance(doc, dict):
+              raise ValueError("server.json root must be a JSON object")
+          doc["version"] = ver
+          packages = doc.get("packages", [])
+          if not isinstance(packages, list):
+              raise ValueError("server.json packages must be a list")
+          for pkg in packages:
+              if not isinstance(pkg, dict):
+                  raise ValueError("server.json package entry must be an object")
+              reg_type = pkg.get("registryType")
+              if reg_type == "pypi":
+                  pkg["version"] = ver
+              elif reg_type == "oci":
+                  pkg["identifier"] = rewrite_oci_identifier(pkg.get("identifier", ""), ver)
+          atomic_replace_regular_utf8(path, json.dumps(doc, indent=2) + "\n", server_stat)
+          PY
+
+      - name: Run local manifest validation
+        id: local_manifest
+        run: |
+          set -euo pipefail
+          digest="$(sha256sum server.json | cut -c1-64)"
+          python3 -I scripts/validate_mcp_manifests.py
+          printf '%s  %s\n' "$digest" server.json | sha256sum -c -
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign for publisher binary verification
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher CLI via SHA-256 and Sigstore
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/mcp-tool.XXXXXXXX")"
+          cd "$work"
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          case "${os}_${arch}" in
+            linux_amd64) expected_sha256="6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05" ;;
+            linux_arm64) expected_sha256="5a967e51a24389b496f65e02fc9ce6bb187763c1de59e37a8f3018323e295a6a" ;;
+            darwin_amd64) expected_sha256="436db8b8da772d833307352652e8d47eebe33f76e5e56e52cba8c3bb45fe9bb0" ;;
+            darwin_arm64) expected_sha256="5193b2c55627027cbda652ae8577aa3221fcff9ad743a011f830e81f361fa061" ;;
+            *) echo "Unsupported platform: ${os}_${arch}" >&2; exit 1 ;;
+          esac
+
+          curl --fail --location --silent --show-error --output "${archive}" "${base_url}/${archive}"
+          curl --fail --location --silent --show-error --output "${archive}.sigstore.json" "${base_url}/${archive}.sigstore.json"
+
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${archive}"
+
+          tar -xzf "${archive}" mcp-publisher
+          chmod +x ./mcp-publisher
+          mv -T ./mcp-publisher "$GITHUB_WORKSPACE/mcp-publisher"
+
+      - name: Validate server.json with mcp-publisher
+        id: validated
+        env:
+          LOCAL_DIGEST: ${{ steps.local_manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$LOCAL_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$LOCAL_DIGEST" server.json | sha256sum -c -
+          ./mcp-publisher validate server.json
+          printf '%s  %s\n' "$LOCAL_DIGEST" server.json | sha256sum -c -
+          printf 'digest=%s\n' "$LOCAL_DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Upload validated server.json artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validated-server-json
+          path: server.json
+          if-no-files-found: error
+
+  release-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+    steps:
+      - name: Require a protected release tag and CI on the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_CREATED: ${{ github.event.created }}
+          TAG_DELETED: ${{ github.event.deleted }}
+          TAG_PROTECTED: ${{ github.ref_protected }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == true ]]; then exit 0; fi
+          [[ "$GITHUB_REF" == refs/tags/v* && "$TAG_PROTECTED" == true ]] || exit 1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$TAG_CREATED" == true && "$TAG_DELETED" == false ]] || exit 1
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" == false ]] || exit 1
+          fi
+          # Matrix jobs have a 15 minute timeout. Allow CI to start after a simultaneous tag push.
+          for attempt in {1..81}; do
+            status="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" |
+              jq -er --arg sha "$GITHUB_SHA" '
+                if (.workflow_runs | type) != "array" then error("invalid CI response")
+                elif .workflow_runs == [] then "waiting"
+                else .workflow_runs[0] |
+                  if .head_sha != $sha or .event != "push" or .head_branch != "main" then error("wrong CI run")
+                  elif .status == "completed" and .conclusion == "success" then "passed"
+                  elif (.status | IN("queued", "requested", "pending", "waiting", "in_progress")) and .conclusion == null then "waiting"
+                  else error("CI did not succeed") end
+                end')"
+            if [[ "$status" == passed ]]; then exit 0; fi
+            [[ "$status" == waiting && "$attempt" -lt 81 ]] || exit 1
+            sleep 15
+          done
+          exit 1
+
+  publish:
+    concurrency:
+      group: qp-mcp-publish-${{ github.ref }}
+      cancel-in-progress: false
+    needs: [validate, release-check]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'false')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.16
+    steps:
+      - name: Download validated server.json artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validated-server-json
+          path: validated-manifest
+
+      - name: Install Cosign for publisher binary verification
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher CLI via SHA-256 and Sigstore
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/mcp-tool.XXXXXXXX")"
+          cd "$work"
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          case "${os}_${arch}" in
+            linux_amd64) expected_sha256="6e2f799550cf843c6fd3350498d56cc49be3dc0af1e6237eb0e6435c7a9d5c05" ;;
+            linux_arm64) expected_sha256="5a967e51a24389b496f65e02fc9ce6bb187763c1de59e37a8f3018323e295a6a" ;;
+            darwin_amd64) expected_sha256="436db8b8da772d833307352652e8d47eebe33f76e5e56e52cba8c3bb45fe9bb0" ;;
+            darwin_arm64) expected_sha256="5193b2c55627027cbda652ae8577aa3221fcff9ad743a011f830e81f361fa061" ;;
+            *) echo "Unsupported platform: ${os}_${arch}" >&2; exit 1 ;;
+          esac
+
+          curl --fail --location --silent --show-error --output "${archive}" "${base_url}/${archive}"
+          curl --fail --location --silent --show-error --output "${archive}.sigstore.json" "${base_url}/${archive}.sigstore.json"
+
+          printf '%s  %s\n' "${expected_sha256}" "${archive}" | sha256sum -c -
+
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${archive}"
+
+          tar -xzf "${archive}" mcp-publisher
+          chmod +x ./mcp-publisher
+          mv -T ./mcp-publisher "$GITHUB_WORKSPACE/mcp-publisher"
+
+      - name: Re-validate artifact manifest with mcp-publisher
+        env:
+          VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          ./mcp-publisher validate validated-manifest/server.json
+
+      - name: Authenticate via GitHub Actions OIDC (bypasses org OAuth bug #1468)
+        run: |
+          set -euo pipefail
+          ./mcp-publisher login github-oidc
+
+      - name: Publish validated server.json to registry.modelcontextprotocol.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATED_DIGEST: ${{ needs.validate.outputs.manifest_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$VALIDATED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          manifest=validated-manifest/server.json
+          version="${GITHUB_REF#refs/tags/v}"
+          jq -e --arg version "$version" '
+            .name == "io.github.Quorum-Proof/quorumproof-verify" and .version == $version
+          ' "$manifest" >/dev/null
+          endpoint="$(jq -er '"https://registry.modelcontextprotocol.io/v0.1/servers/" + (.name | @uri) + "/versions/" + (.version | @uri)' "$manifest")"
+
+          # A rerun must distinguish an existing identical version from a conflicting one.
+          # Require a structured missing-version response before the single submission.
+          read_version() {
+            unset GH_TOKEN
+            local response status body
+            response="$(curl --disable --silent --show-error --proto '=https' --connect-timeout 5 --max-time 15 \
+              --max-filesize 2097152 --header 'Accept: application/json' --header 'Cache-Control: no-cache' \
+              --write-out '\n%{http_code}' "$endpoint")" || exit 1
+            status="${response##*$'\n'}"
+            body="${response%$'\n'*}"
+            case "$status" in
+              200)
+                jq -se --slurpfile expected "$manifest" '
+                  length == 1 and ($expected | length) == 1 and .[0].server == $expected[0]
+                ' <<< "$body" >/dev/null || { echo "Published manifest does not match validated input" >&2; exit 1; }
+                printf 'present' ;;
+              404)
+                jq -se 'length == 1 and .[0].status == 404' <<< "$body" >/dev/null || exit 1
+                printf 'absent' ;;
+              *) echo "Registry lookup failed (HTTP $status)" >&2; exit 1 ;;
+            esac
+          }
+          before="$(read_version)"
+          # Resolve the live reference, peeling annotated tags to the exact release commit.
+          [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${GITHUB_REF#refs/}")"
+          jq -e --arg ref "$GITHUB_REF" '.ref == $ref' <<< "$ref" >/dev/null
+          for depth in {1..8}; do
+            kind="$(jq -er '.object.type' <<< "$ref")"
+            sha="$(jq -er '.object.sha' <<< "$ref")"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            if [[ "$kind" == commit ]]; then break; fi
+            [[ "$kind" == tag && "$depth" -lt 8 ]] || exit 1
+            ref="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha")"
+            jq -e --arg sha "$sha" '.sha == $sha' <<< "$ref" >/dev/null
+          done
+          unset GH_TOKEN
+          [[ "$kind" == commit && "$sha" == "$GITHUB_SHA" ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          if [[ "$before" == present ]]; then
+            echo "Exact manifest already published"
+            exit 0
+          fi
+          [[ "$before" == absent ]] || exit 1
+          printf '%s  %s\n' "$VALIDATED_DIGEST" validated-manifest/server.json | sha256sum -c -
+          ./mcp-publisher publish validated-manifest/server.json
+          # Retry readback only. Never resubmit after an ambiguous result.
+          for delay in 0 3 6; do
+            if [[ "$delay" != 0 ]]; then sleep "$delay"; fi
+            after="$(read_version)"
+            if [[ "$after" == present ]]; then exit 0; fi
+          done
+          echo "Registry did not confirm publication. Check the version before retrying." >&2
+          exit 1

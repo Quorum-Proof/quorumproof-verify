@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.quorumproof/quorumproof-mcp",
+  "title": "QuorumProof Deterministic Verification MCP",
+  "description": "Zero-auth deterministic verification tools for DNS posture, rounding drift, and SHA-256 receipts.",
+  "version": "1.0.0",
+  "websiteUrl": "https://quorumproof.com/mcp",
+  "repository": {
+    "url": "https://github.com/Quorum-Proof/quorumproof-verify",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://quorumproof.com/mcp"
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "mcpName": "com.quorumproof/quorumproof-mcp",
+      "dnsVerificationMethod": "dns-txt-or-well-known-http",
+      "verdictLlmCalls": 0
+    }
+  }
+}

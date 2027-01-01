@@ -1,0 +1,218 @@
+name: 'QuorumProof Offline Evidence Verifier'
+author: 'QuorumProof'
+description: 'Offline SHA-256/Ed25519 QuorumProof bundle verifier (setup may use network; use skip-install: true for air-gapped CI).'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  bundle-dir:
+    description: 'Path to the evidence bundle directory containing MANIFEST.sha256, evidence_bundle.json, and RELEASE-SIGNOFF.md.'
+    required: true
+  pubkey:
+    description: 'Path to a trusted Ed25519 public key PEM file. Required for default release verification unless allow-unsigned is true.'
+    required: false
+    default: ''
+  allow-legacy-sig:
+    description: 'Accept raw 64-byte MANIFEST.sha256.sig files when MANIFEST.sig.json is absent.'
+    required: false
+    default: 'false'
+  allow-unsigned:
+    description: 'Explicitly allow unsigned integrity-only verification (INTEGRITY_OK_UNSIGNED) when pubkey is omitted. Defaults to false (fail-closed).'
+    required: false
+    default: 'false'
+  fail-on-hold:
+    description: 'Exit non-zero (exit 2) when bundle integrity and signature verify cleanly but the verdict is HOLD_REGRESSION_DETECTED.'
+    required: false
+    default: 'true'
+  package-source:
+    description: 'Optional Python package spec or explicit trusted local path (use ./ for a directory) for quorumproof-verify. Default install runs setup-python and pip in a fresh venv, which can require network access.'
+    required: false
+    default: ''
+  python-version:
+    description: 'Python version used to run quorumproof-verify (3.10 or newer).'
+    required: false
+    default: '3.12'
+  skip-install:
+    description: 'Skip setup-python and pip install for offline/air-gapped runners when quorumproof-verify and cryptography are preinstalled for python3 -I (or python -I on Windows).'
+    required: false
+    default: 'false'
+
+outputs:
+  verdict:
+    description: 'Verified bundle verdict (PASS_READY_FOR_RELEASE, HOLD_REGRESSION_DETECTED, INTEGRITY_OK_UNSIGNED, or TAMPER_OR_INVALID).'
+    value: ${{ steps.verify.outputs.verdict }}
+  bundle_sha256:
+    description: 'SHA-256 hex digest of MANIFEST.sha256.'
+    value: ${{ steps.verify.outputs.bundle_sha256 }}
+  chain_head_sha256:
+    description: 'SHA-256 hex digest of the evidence check chain head.'
+    value: ${{ steps.verify.outputs.chain_head_sha256 }}
+  matched_count:
+    description: 'Count of deterministic checks that matched expected values.'
+    value: ${{ steps.verify.outputs.matched_count }}
+  drift_count:
+    description: 'Count of deterministic checks with detected discrepancies.'
+    value: ${{ steps.verify.outputs.drift_count }}
+  signature_verified:
+    description: 'Boolean string (true or false) indicating whether Ed25519 signature verification succeeded.'
+    value: ${{ steps.verify.outputs.signature_verified }}
+  action_exit_code:
+    description: 'Final exit code returned by the action (0 pass/allowed hold, 2 blocked hold, 3 tamper or invalid input).'
+    value: ${{ steps.verify.outputs.action_exit_code }}
+  verifier_exit_code:
+    description: 'Exit code returned by the underlying offline bundle verifier before applying fail-on-hold.'
+    value: ${{ steps.verify.outputs.verifier_exit_code }}
+  exit_code:
+    description: 'Final action exit code (matches action_exit_code).'
+    value: ${{ steps.verify.outputs.exit_code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      if: inputs.skip-install != 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install quorumproof-verify in isolated virtual environment
+      id: install
+      if: inputs.skip-install != 'true'
+      shell: bash
+      env:
+        QP_PACKAGE_SOURCE: ${{ inputs.package-source }}
+      run: |
+        set -euo pipefail
+        if [[ "${QP_TEST_FORBID_INSTALL:-}" == "1" ]]; then
+          echo "Unexpected install during preinstalled verification" >&2
+          exit 1
+        fi
+        PKG_SPEC="${QP_PACKAGE_SOURCE:-${GITHUB_ACTION_PATH}}"
+        case "$PKG_SPEC" in
+          -*)
+            echo "package-source must not start with '-': ${PKG_SPEC}" >&2
+            exit 1 ;;
+        esac
+        # pip runs from a clean directory. Anchor local inputs before changing
+        # directories, preserving drive/UNC paths, URIs and named requirements.
+        case "$PKG_SPEC" in
+          /*|[a-zA-Z]:/*|[a-zA-Z]:\\*|\\\\*|*://*|file:*|*" @ "*) ;;
+          *)
+            # Use the filename alone for classification, but pass the original
+            # extras suffix as part of the single quoted argument to pip.
+            local_name="${PKG_SPEC%%\[*}"
+            case "$local_name" in
+              .|..|*/*|*\\*|*.whl|*.tar.gz|*.zip)
+                PKG_SPEC="$PWD/${PKG_SPEC//\\//}" ;;
+            esac ;;
+        esac
+        TRUSTED_ROOT="${RUNNER_TEMP:-/tmp}"
+        VENV_DIR="$(mktemp -d "${TRUSTED_ROOT}/qp-verify-venv.XXXXXX")"
+        IS_WINDOWS=false
+        case "${RUNNER_OS:-$(uname -s 2>/dev/null || echo "")}" in
+          Windows|MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=true ;;
+        esac
+        cd "${TRUSTED_ROOT}"
+        if [[ "${IS_WINDOWS}" == "true" ]] && command -v python >/dev/null 2>&1; then
+          python -I -m venv "${VENV_DIR}"
+        else
+          python3 -I -m venv "${VENV_DIR}"
+        fi
+        if [[ "${IS_WINDOWS}" == "true" ]]; then
+          VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+        else
+          VENV_PYTHON="${VENV_DIR}/bin/python"
+        fi
+        if [[ ! -f "${VENV_PYTHON}" ]]; then
+          if [[ -f "${VENV_DIR}/Scripts/python.exe" ]]; then
+            VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+          elif [[ -f "${VENV_DIR}/bin/python" ]]; then
+            VENV_PYTHON="${VENV_DIR}/bin/python"
+          else
+            echo "Virtual environment Python interpreter not found under ${VENV_DIR}" >&2
+            exit 1
+          fi
+        fi
+        if [[ "${IS_WINDOWS}" == "true" || "${VENV_PYTHON}" == *.exe ]]; then
+          NULL_DEVICE="nul"
+        else
+          NULL_DEVICE="/dev/null"
+        fi
+        unset VIRTUAL_ENV
+        for pip_var in "${!PIP_@}"; do
+          unset "${pip_var}"
+        done
+        PIP_CONFIG_FILE="${NULL_DEVICE}" "${VENV_PYTHON}" -I -m pip install \
+          --isolated --disable-pip-version-check --no-input --quiet \
+          --only-binary=:all: --require-hashes -r "${GITHUB_ACTION_PATH}/.github/action/requirements.lock"
+        # Runtime and build dependencies are already installed from the reviewed wheel set.
+        PIP_CONFIG_FILE="${NULL_DEVICE}" "${VENV_PYTHON}" -I -m pip install \
+          --isolated --disable-pip-version-check --no-input --quiet \
+          --no-deps --no-build-isolation "${PKG_SPEC}"
+        "${VENV_PYTHON}" -I -c '
+        import pathlib, sys
+        import cryptography
+        import cryptography.hazmat.primitives.asymmetric.ed25519
+        import quorumproof_verify
+        import quorumproof_verify.cli
+        venv_root = pathlib.Path(sys.argv[1]).resolve()
+        if pathlib.Path(sys.prefix).resolve() != venv_root or sys.prefix == sys.base_prefix:
+            raise SystemExit(f"Unexpected virtual environment prefix: {sys.prefix!r} (expected {venv_root})")
+        for mod in (quorumproof_verify, quorumproof_verify.cli, cryptography, cryptography.hazmat.primitives.asymmetric.ed25519):
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file:
+                raise SystemExit(f"Installed module {mod.__name__} is missing __file__")
+            resolved = pathlib.Path(mod_file).resolve()
+            if not resolved.is_relative_to(venv_root):
+                raise SystemExit(f"Installed module {mod.__name__} resolved outside venv: {resolved}")
+        ' "${VENV_DIR}"
+        printf 'python_bin=%s\n' "${VENV_PYTHON}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run strict offline verification
+      id: verify
+      shell: bash
+      env:
+        QP_BUNDLE_DIR: ${{ inputs.bundle-dir }}
+        QP_PUBKEY: ${{ inputs.pubkey }}
+        QP_ALLOW_LEGACY_SIG: ${{ inputs.allow-legacy-sig }}
+        QP_ALLOW_UNSIGNED: ${{ inputs.allow-unsigned }}
+        QP_FAIL_ON_HOLD: ${{ inputs.fail-on-hold }}
+        QP_PYTHON_BIN: ${{ steps.install.outputs.python_bin }}
+      run: |
+        set -euo pipefail
+        IS_WINDOWS=false
+        case "${RUNNER_OS:-$(uname -s 2>/dev/null || echo "")}" in
+          Windows|MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=true ;;
+        esac
+        if [[ -n "${QP_PYTHON_BIN:-}" ]]; then
+          PYTHON_BIN="${QP_PYTHON_BIN}"
+        elif [[ "${IS_WINDOWS}" == "true" ]] && command -v python >/dev/null 2>&1; then
+          PYTHON_BIN="python"
+        else
+          PYTHON_BIN="python3"
+        fi
+        BUNDLE_ARG="${QP_BUNDLE_DIR:-}"
+        PUBKEY_ARG="${QP_PUBKEY:-}"
+        if [[ -n "${BUNDLE_ARG//[[:space:]]}" || -n "${PUBKEY_ARG//[[:space:]]}" ]]; then
+          PATH_BUF="$(mktemp "${RUNNER_TEMP:-/tmp}/qp-paths.XXXXXX")"
+          trap 'rm -f "${PATH_BUF}"' EXIT
+          "${PYTHON_BIN}" -I -c '
+        import os, sys
+        flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(sys.argv[1], flags), "wb") as fh:
+            for name in ("QP_BUNDLE_DIR", "QP_PUBKEY"):
+                val = os.environ.get(name, "")
+                out = val if (not val.strip() or val.startswith("~")) else os.path.abspath(val)
+                fh.write(os.fsencode(out) + b"\0")
+        ' "${PATH_BUF}"
+          {
+            IFS= read -r -d '' BUNDLE_ARG
+            IFS= read -r -d '' PUBKEY_ARG
+          } < "${PATH_BUF}"
+          rm -f "${PATH_BUF}"
+          trap - EXIT
+        fi
+        cd "${RUNNER_TEMP:-/tmp}"
+        QP_BUNDLE_DIR="${BUNDLE_ARG}" QP_PUBKEY="${PUBKEY_ARG}" \
+          "${PYTHON_BIN}" -I "${GITHUB_ACTION_PATH}/scripts/run_verify.py"
