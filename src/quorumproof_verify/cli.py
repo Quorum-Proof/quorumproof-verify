@@ -463,7 +463,7 @@ def _manifest_create(args: argparse.Namespace) -> int:
                     ino = _target_inode(target)
                     if ino is not None:
                         skip_folded_inodes.append((fold_relpath(rel), ino))
-        files = walk_regular_files(
+        files, left_out = walk_regular_files(
             root_fd,
             excludes=args.exclude or (),
             extra_skip_relpaths=skip_rels,
@@ -516,6 +516,7 @@ def _manifest_create(args: argparse.Namespace) -> int:
         "manifest_path": str(output_path),
         "manifest_sha256": manifest_sha,
         "signed": envelope_path is not None,
+        "skipped_by_default": left_out,
     }
     if envelope_path is not None:
         result["envelope_path"] = str(envelope_path)
@@ -523,6 +524,7 @@ def _manifest_create(args: argparse.Namespace) -> int:
     message = (
         f"Wrote {len(files)} SHA-256 digests to {output_path}{sig_note} "
         f"(manifest SHA-256 {manifest_sha[:12]})."
+        + (f" Left out: {', '.join(left_out)}." if left_out else "")
     )
     return _report(args, result, 0, message, command_label="manifest create")
 
@@ -577,18 +579,21 @@ def _manifest_verify(args: argparse.Namespace) -> int:
                     ino = _target_inode(target)
                     if ino is not None:
                         skip_folded_inodes.append((fold_relpath(rel), ino))
-        present_files = walk_regular_files(
+        refuse_extra = args.strict or args.fail_on_extra
+        present_files, not_checked = walk_regular_files(
             root_fd,
             excludes=args.exclude or (),
             extra_skip_relpaths=skip_rels,
             skip_folded_inodes=skip_folded_inodes,
+            default_excludes=not refuse_extra,
         )
         extra_files = sorted(set(present_files) - set(entries))
-        if extra_files and (args.strict or args.fail_on_extra):
+        if extra_files and refuse_extra:
             preview = ", ".join(extra_files[:5])
             raise CliError(
                 "MANIFEST_EXTRA_FILES",
-                f"Unexpected unmanifested files ({len(extra_files)}): {preview}",
+                f"Unexpected unmanifested files ({len(extra_files)}): {preview}. "
+                "Use --exclude for files that are meant to be there",
                 1,
             )
 
@@ -611,11 +616,14 @@ def _manifest_verify(args: argparse.Namespace) -> int:
         "manifest_sha256": sha256_bytes(manifest_bytes),
         "extra_files_count": len(extra_files),
         "extra_files": extra_files,
+        "skipped_by_default": not_checked,
         "signature_verified": signed,
         "verdict": verdict,
     }
     sig_note = "Ed25519 signature verified" if signed else "unsigned SHA-256 integrity only"
     message = f"Verified {len(entries)} files ({sig_note}). Verdict {verdict}."
+    if not_checked:
+        message += f" Not checked: {', '.join(not_checked)}."
     return _report(args, result, 0, message, command_label="manifest verify")
 
 

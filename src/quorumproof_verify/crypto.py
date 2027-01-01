@@ -69,7 +69,7 @@ DEFAULT_VCS_EXCLUDES = frozenset(
         ".svn",
         "__pycache__",
         ".pytest_cache",
-        ".DS_Store",
+        ".DS_Store",  # a file, the others are folders
     }
 )
 DEFAULT_ROOT_ARTIFACT_FILES = frozenset(
@@ -445,11 +445,7 @@ def parse_manifest(raw: bytes, required: Sequence[str] = ()) -> dict[str, str]:
     return entries
 
 
-def _is_excluded(rel: str, name: str, excludes: Sequence[str], *, is_dir: bool = False) -> bool:
-    if rel in DEFAULT_VCS_EXCLUDES:
-        return True
-    if not is_dir and rel in DEFAULT_ROOT_ARTIFACT_FILES:
-        return True
+def _is_excluded(rel: str, name: str, excludes: Sequence[str]) -> bool:
     return any(
         fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) for pat in excludes
     )
@@ -473,13 +469,21 @@ def walk_regular_files(
     excludes: Sequence[str] = (),
     extra_skip_relpaths: Iterable[str] = (),
     skip_folded_inodes: Iterable[tuple[str, tuple[int, int]]] = (),
-) -> list[str]:
-    """Walk directory descriptor safely without following symlinks; return sorted relpaths."""
+    default_excludes: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Walk directory descriptor safely without following symlinks.
+
+    Return the sorted relpaths, and the root names left out without the caller asking for it.
+
+    Pass default_excludes=False when an unlisted file must not go unnoticed: a hook in .git or
+    compiled code in __pycache__ is as unsigned as any other extra file.
+    """
     skip_set = set(extra_skip_relpaths)
     skip_inode_map: dict[str, set[tuple[int, int]]] = {}
     for f_rel, ino in skip_folded_inodes:
         skip_inode_map.setdefault(f_rel, set()).add(ino)
     collected: list[str] = []
+    left_out: list[str] = []
 
     def _walk(dir_fd: int, prefix: str) -> None:
         try:
@@ -492,7 +496,10 @@ def walk_regular_files(
         folded_counts = Counter(fold_path_part(name) for name in names)
         for name in names:
             rel = f"{prefix}/{name}" if prefix else name
-            if _is_excluded(rel, name, excludes, is_dir=True):
+            if _is_excluded(rel, name, excludes):
+                continue
+            if default_excludes and rel in DEFAULT_VCS_EXCLUDES:
+                left_out.append(rel)
                 continue
             try:
                 st = _lstat_name(dir_fd, name)
@@ -532,7 +539,7 @@ def walk_regular_files(
                 )
 
     _walk(root_fd, "")
-    return sorted(collected)
+    return sorted(collected), left_out
 
 
 def build_signature_envelope(manifest: bytes, privkey_path: Path) -> bytes:

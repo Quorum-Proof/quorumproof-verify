@@ -188,7 +188,7 @@ def test_rounding_cli_entrypoint_stdin_subprocess() -> None:
         check=False,
     )
     assert v_res.returncode == 0
-    assert "0.1.0" in v_res.stdout
+    assert "0.2.0" in v_res.stdout
 
 
 def test_rounding_high_precision_totals_duplicate_json_keys_missing_id_and_tsv_codes(
