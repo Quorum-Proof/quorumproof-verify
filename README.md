@@ -152,6 +152,20 @@ View [Quorum-Proof/quorumproof-verify on Glama](https://glama.ai/mcp/servers/Quo
 
 [![Quorum-Proof/quorumproof-verify MCP server](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify/badges/score.svg)](https://glama.ai/mcp/servers/Quorum-Proof/quorumproof-verify)
 
+## Rehearse a restore offline
+
+The `reconcile_multiset_rows` tool compares two extracts. When you supply a nonempty `keys` list, every row must contain every selected field. A missing field returns `ARGUMENTS_INVALID`. An explicit JSON `null` remains a value.
+
+Run the [SQLite example](examples/restore_projection.py) from a source checkout with Python 3.10 or later.
+
+```sh
+PYTHONPATH=src python examples/restore_projection.py
+```
+
+The example backs up two synthetic invoices into a second in-memory database. Reversing the row order passes. Dropping the nullable fee column from the export returns `ARGUMENTS_INVALID` even though the row counts agree. Replacing a null fee with zero reports `drift`. Rolling back that change restores parity. The command exits nonzero if any result differs.
+
+This checks the supplied rows. Empty extracts cannot establish which columns exist in the database.
+
 ## Exit Codes
 
 - `0`: Verification passed, or rounding input has zero drift (or `--no-fail-on-drift` was set).

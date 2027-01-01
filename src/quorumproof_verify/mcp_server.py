@@ -119,7 +119,7 @@ TOOLS: list[dict[str, Any]] = [
                 "keys": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional subset of field names to compare per row.",
+                    "description": "Optional fields to compare. Each selected field must exist in every row.",
                 },
             },
             "required": ["left_rows", "right_rows"],
@@ -242,8 +242,12 @@ def _tool_verify_manifest_directory(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _canonical_row_key(row: Mapping[str, Any], keys: list[str] | None) -> str:
-    projected = {k: row.get(k) for k in keys} if keys else dict(row)
+def _canonical_row_key(row: Mapping[str, Any], keys: list[str] | None, location: str) -> str:
+    # A missing column is not an explicit JSON null, even when both extracts omit it.
+    try:
+        projected = {k: row[k] for k in keys} if keys else dict(row)
+    except KeyError as exc:
+        raise CliError("ARGUMENTS_INVALID", f"{location} is missing a selected field") from exc
     return json.dumps(projected, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
@@ -266,11 +270,11 @@ def _tool_reconcile_multiset_rows(args: Mapping[str, Any]) -> dict[str, Any]:
     for i, r in enumerate(left):
         if not isinstance(r, Mapping):
             raise CliError("ARGUMENTS_INVALID", f"left_rows[{i}] must be an object")
-        left_counts[_canonical_row_key(r, keys)] += 1
+        left_counts[_canonical_row_key(r, keys, f"left_rows[{i}]")] += 1
     for i, r in enumerate(right):
         if not isinstance(r, Mapping):
             raise CliError("ARGUMENTS_INVALID", f"right_rows[{i}] must be an object")
-        right_counts[_canonical_row_key(r, keys)] += 1
+        right_counts[_canonical_row_key(r, keys, f"right_rows[{i}]")] += 1
 
     set_equal = set(left_counts) == set(right_counts)
     multiset_equal = left_counts == right_counts
